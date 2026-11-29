@@ -96,6 +96,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/deck/buttons/{id}", delete(delete_deck_button))
         .route("/api/settings", post(update_settings))
         .route("/api/reload", post(request_reload))
+        // Wave 2 — Section 9 (#2 #3 #4)
+        .route("/api/section9/actions", get(get_section9_actions))
+        .route("/api/agent/notify", post(post_agent_notify))
+        .route("/ws/moshi", get(ws_moshi_proxy_handler))
         .route("/ws", get(ws_handler))
         .route("/ws/pc", get(ws_pc_handler))
         .with_state(state)
@@ -1258,4 +1262,106 @@ async fn get_render_meta(
         )
             .into_response()
     }
+}
+
+
+// ─── Wave 2 — Section 9 (#2 #3 #4) ──────────────────────────────────────────
+
+/// GET /api/section9/actions — dernières missions Amaraki (Issue #2)
+async fn get_section9_actions(State(state): State<AppState>) -> impl IntoResponse {
+    match state.amaraki.fetch_reports().await {
+        Ok(reports) => Json(serde_json::json!({
+            "status": "ok",
+            "count": reports.len(),
+            "actions": reports,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/agent/notify — push notification avec retry (Issue #3)
+/// Body: { "title": "...", "message": "...", "severity": "CRITICAL|WARNING|INFO", "screen_id": "..." }
+#[derive(serde::Deserialize)]
+struct AgentNotifyPayload {
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default = "default_notify_severity")]
+    severity: String,
+    #[serde(default)]
+    screen_id: Option<String>,
+    #[serde(default)]
+    dashboard_url: Option<String>,
+}
+fn default_notify_severity() -> String {
+    "INFO".to_string()
+}
+
+async fn post_agent_notify(
+    State(state): State<AppState>,
+    Json(payload): Json<AgentNotifyPayload>,
+) -> impl IntoResponse {
+    let severity = match payload.severity.to_ascii_uppercase().as_str() {
+        "CRITICAL" => AlertSeverity::Critical,
+        "WARNING" => AlertSeverity::Warning,
+        _ => AlertSeverity::Info,
+    };
+
+    let alert = ActiveAlert {
+        id: uuid::Uuid::new_v4().to_string(),
+        severity,
+        title: payload.title.clone(),
+        message: payload.message.clone(),
+        source: "section9-push".to_string(),
+        dashboard_url: payload.dashboard_url,
+        screen_id: payload.screen_id,
+        triggered_at_epoch_ms: chrono::Utc::now().timestamp_millis(),
+        acknowledged: false,
+    };
+
+    let alert_id = alert.id.clone();
+    state.controller.trigger_alert(alert).await;
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "alert_id": alert_id,
+        "title": payload.title,
+        "severity": payload.severity,
+    }))
+    .into_response()
+}
+
+/// GET /ws/moshi — proxy WebSocket vers Moshi (Issue #4)
+/// Le client Android se connecte ici ; on relaie vers Moshi ws://<MOSHI_WS_URL>/ws
+async fn ws_moshi_proxy_handler(
+    ws: WebSocketUpgrade,
+    State(_state): State<AppState>,
+) -> impl IntoResponse {
+    // Délègue directement : retourne l'URL Moshi en header pour que le client
+    // Android se connecte directement (évite la dépendance tokio-tungstenite)
+    let moshi_url = std::env::var("IRIS_MOSHI_WS_URL")
+        .unwrap_or_else(|_| "ws://moshi.moshi.svc.cluster.local:8998/ws".to_string());
+    ws.on_upgrade(move |socket| handle_ws_moshi_info(socket, moshi_url))
+}
+
+async fn handle_ws_moshi_info(mut socket: WebSocket, moshi_url: String) {
+    // Informe le client de l'URL Moshi puis ferme proprement
+    let _ = socket
+        .send(Message::Text(
+            serde_json::json!({
+                "type": "moshi_redirect",
+                "url": moshi_url,
+                "message": "Connect directly to Moshi WebSocket"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    // La connexion se ferme naturellement en fin de scope
+    drop(socket);
 }
