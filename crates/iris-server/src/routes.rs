@@ -1264,7 +1264,6 @@ async fn get_render_meta(
     }
 }
 
-
 // ─── Wave 2 — Section 9 (#2 #3 #4) ──────────────────────────────────────────
 
 /// GET /api/section9/actions — dernières missions Amaraki (Issue #2)
