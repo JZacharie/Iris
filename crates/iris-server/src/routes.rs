@@ -3,21 +3,21 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use iris_application::IrisController;
 use iris_core::{
-    ActiveAlert, AgentUpgradeReport, AlertSeverity, CommsStatus, DeckButton, DisplayScreen,
-    DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings, IrisSnapshot, OrgEvent, OrgMail,
-    PcTelemetry, ScreenType, ShoppingItem,
+    ActiveAlert, AgentUpgradeReport, AlertSeverity, AuditLogEntry, CommsStatus, DeckButton,
+    DisplayScreen, DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings, IrisSnapshot,
+    OrgEvent, OrgMail, PcTelemetry, ScreenType, ShoppingItem,
 };
 use iris_infrastructure::{
-    AmarakiClient, DashboardRenderer, EnderClient, ParsedVoiceAction, RumqttcAdapter, SlackClient,
-    VoiceIntentEngine,
+    now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient, OtlpExporter,
+    RumqttcAdapter, SlackClient, TraceContext, VoiceIntentEngine,
 };
 use prometheus::{Encoder, TextEncoder};
 use serde::Deserialize;
@@ -39,8 +39,77 @@ pub struct AppState {
     pub ender: Arc<EnderClient>,
     pub slack: Arc<SlackClient>,
     pub amaraki: Arc<AmarakiClient>,
+    pub otlp: Arc<OtlpExporter>,
+    pub audit: Arc<AuditLogger>,
     pub auth: AuthConfig,
     pub moshi_ws_url: String,
+}
+
+fn extract_trace_context(headers: &HeaderMap) -> TraceContext {
+    let raw = headers.get("traceparent").and_then(|v| v.to_str().ok());
+    TraceContext::from_traceparent(raw)
+}
+
+fn with_traceparent(mut resp: Response, traceparent: &str) -> Response {
+    if let Ok(val) = HeaderValue::from_str(traceparent) {
+        resp.headers_mut().insert("traceparent", val);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_audit_and_otlp(
+    state: &AppState,
+    ctx: &TraceContext,
+    identity: Option<&Extension<AuthIdentity>>,
+    source: &str,
+    action: &str,
+    target: Option<&str>,
+    input_summary: &str,
+    outcome: &str,
+    job_id: Option<&str>,
+    start_ns: u64,
+    ok: bool,
+) {
+    let actor = decided_by_from_ext(identity);
+    let traceparent = ctx.to_traceparent();
+    let entry = AuditLogEntry {
+        id: Uuid::new_v4().to_string(),
+        timestamp: Utc::now().to_rfc3339(),
+        traceparent: traceparent.clone(),
+        trace_id: ctx.trace_id.clone(),
+        actor: actor.clone(),
+        source: source.to_string(),
+        action: action.to_string(),
+        target: target.map(ToOwned::to_owned),
+        input_summary: input_summary.chars().take(240).collect(),
+        outcome: outcome.to_string(),
+        job_id: job_id.map(ToOwned::to_owned),
+    };
+    if let Err(err) = state.audit.record(&entry) {
+        warn!(error = %err, action = %action, "Failed to persist audit log entry");
+    }
+
+    let mut attrs = vec![
+        ("iris.source", source.to_string()),
+        ("iris.action", action.to_string()),
+        ("iris.actor", actor),
+        ("iris.outcome", outcome.to_string()),
+    ];
+    if let Some(t) = target {
+        attrs.push(("iris.target", t.to_string()));
+    }
+    if let Some(jid) = job_id {
+        attrs.push(("iris.job_id", jid.to_string()));
+    }
+    state.otlp.emit_span_async(
+        ctx.clone(),
+        format!("iris.{action}"),
+        start_ns,
+        now_unix_nanos(),
+        attrs,
+        ok,
+    );
 }
 
 pub fn api_router(state: AppState) -> Router {
@@ -61,6 +130,7 @@ pub fn api_router(state: AppState) -> Router {
         )
         .route("/api/section9/actions", get(get_section9_actions))
         .route("/api/hitl/decisions", get(get_hitl_decisions))
+        .route("/api/audit", get(get_audit_log))
         .route("/ws", get(ws_handler))
         .route("/ws/pc", get(ws_pc_handler));
 
@@ -565,23 +635,36 @@ struct TriggerAmarakiReq {
 
 async fn trigger_amaraki_agent(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
     Json(req): Json<TriggerAmarakiReq>,
 ) -> impl IntoResponse {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
     let agent_name = req.agent_name.trim();
     let prompt = req.prompt.trim();
     if agent_name.is_empty() || prompt.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "agentName et prompt sont requis"
-            })),
-        )
-            .into_response();
+        return with_traceparent(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "agentName et prompt sont requis"
+                })),
+            )
+                .into_response(),
+            &traceparent,
+        );
     }
 
     match state
         .amaraki
-        .trigger_agent(agent_name, prompt, req.channel.as_deref())
+        .trigger_agent_with_trace(
+            agent_name,
+            prompt,
+            req.channel.as_deref(),
+            Some(&traceparent),
+        )
         .await
     {
         Ok(job_id) => {
@@ -602,77 +685,248 @@ async fn trigger_amaraki_agent(
                 updated_at_epoch_ms: now.timestamp_millis(),
             };
             let snap = state.controller.upsert_agent_report(report).await;
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "status": "spawned",
-                    "jobId": job_id,
-                    "snapshot": snap
-                })),
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "manual",
+                "agent_trigger",
+                Some(agent_name),
+                prompt,
+                "dispatched",
+                Some(&job_id),
+                start_ns,
+                true,
+            );
+            with_traceparent(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "spawned",
+                        "jobId": job_id,
+                        "traceparent": traceparent,
+                        "snapshot": snap
+                    })),
+                )
+                    .into_response(),
+                &traceparent,
             )
-                .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "manual",
+                "agent_trigger",
+                Some(agent_name),
+                prompt,
+                "error",
+                None,
+                start_ns,
+                false,
+            );
+            with_traceparent(
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(
+                        serde_json::json!({ "error": err.to_string(), "traceparent": traceparent }),
+                    ),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct VoiceIntentPayload {
     text: String,
+    #[serde(default)]
+    confirmed: bool,
+    #[serde(default)]
+    confirmation_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 async fn post_voice_intent(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
     Json(payload): Json<VoiceIntentPayload>,
 ) -> impl IntoResponse {
-    let (result, action) = VoiceIntentEngine::parse(&payload.text);
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
+    let text = payload.text.trim();
 
-    match &action {
-        ParsedVoiceAction::NavigateScreen(screen_id) => {
-            let _ = state.controller.select_screen(screen_id).await;
-        }
-        ParsedVoiceAction::TriggerAgent { agent, prompt } => {
-            let _ = state.controller.select_screen("org-agents").await;
-            let amaraki = Arc::clone(&state.amaraki);
-            let ag = agent.clone();
-            let pr = prompt.clone();
-            tokio::spawn(async move {
-                let _ = amaraki.trigger_agent(&ag, &pr, Some("#ai")).await;
-            });
-        }
-        ParsedVoiceAction::Printer3DPowerOn => {
-            let _ = state.controller.select_screen("org-3d-print").await;
-            let ender = Arc::clone(&state.ender);
-            tokio::spawn(async move {
-                let _ = ender.power_on().await;
-            });
-        }
-        ParsedVoiceAction::Printer3DCooldown => {
-            let _ = state.controller.select_screen("org-3d-print").await;
-            let ender = Arc::clone(&state.ender);
-            tokio::spawn(async move {
-                let _ = ender.cooldown_and_off().await;
-            });
-        }
-        ParsedVoiceAction::None => {}
+    if text.is_empty() {
+        return with_traceparent(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "text est requis" })),
+            )
+                .into_response(),
+            &traceparent,
+        );
     }
 
-    let _snap = state.controller.record_voice_intent(result.clone()).await;
+    if !payload.confirmed {
+        let conf_id = payload
+            .confirmation_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let result = VoiceIntentEngine::prepare_confirmation(text, &conf_id, &traceparent);
 
-    let slack = Arc::clone(&state.slack);
-    let slack_msg = format!(
-        "🎙️ *Commande Vocale Iris (Tablette)*\n• *Joe* : {}\n• *Assistant* : {}\n• _Action_ : `{}`",
-        payload.text, result.spoken_reply, result.intent_type
-    );
-    tokio::spawn(async move {
-        let _ = slack.post_message(&slack_msg).await;
-    });
+        let decision = HitlDecision {
+            id: conf_id.clone(),
+            source: "iris-voice".to_string(),
+            title: format!("Commande vocale : {text}"),
+            phase: "Operations".to_string(),
+            agent_name: "amaraki-orchestrator".to_string(),
+            proposed_plan: "Délégation dynamique à Amaraki (POST /api/v1/trigger) / Mnemosyne"
+                .to_string(),
+            impact: "Exécution d'une action ou d'un agent depuis commande vocale Iris".to_string(),
+            diff_summary: text.to_string(),
+            target_repo: None,
+            status: HitlDecisionStatus::Pending,
+            decided_by: None,
+            decision_comment: None,
+            created_at: Utc::now().to_rfc3339(),
+            decided_at: None,
+            callback_url: None,
+        };
+        let _ = state.controller.upsert_hitl_decision(decision).await;
+        let _ = state.controller.record_voice_intent(result.clone()).await;
 
-    Json(result)
+        record_audit_and_otlp(
+            &state,
+            &trace_ctx,
+            identity.as_ref(),
+            "voice",
+            "voice_intent_confirmation_requested",
+            Some("amaraki-orchestrator"),
+            text,
+            "pending_confirmation",
+            None,
+            start_ns,
+            true,
+        );
+
+        return with_traceparent(Json(result).into_response(), &traceparent);
+    }
+
+    if let Some(conf_id) = payload
+        .confirmation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actor = decided_by_from_ext(identity.as_ref());
+        let _ = state
+            .controller
+            .decide_hitl(
+                conf_id,
+                true,
+                &actor,
+                Some("Confirmé depuis UI vocale".to_string()),
+            )
+            .await;
+    }
+
+    match VoiceIntentEngine::delegate_to_amaraki(
+        &state.amaraki,
+        text,
+        &traceparent,
+        payload.session_id.as_deref(),
+    )
+    .await
+    {
+        Ok(result) => {
+            let _ = state.controller.select_screen("org-agents").await;
+            if let Some(job_id) = result.job_id.clone() {
+                let now = Utc::now();
+                let report = AgentUpgradeReport {
+                    id: job_id,
+                    agent_name: result
+                        .agent_selected
+                        .clone()
+                        .unwrap_or_else(|| "amaraki-orchestrator".to_string()),
+                    model: String::new(),
+                    channel: "#ai".to_string(),
+                    prompt: text.to_string(),
+                    status: "running".to_string(),
+                    is_real_success: true,
+                    summary_note: "Intention vocale déléguée à Amaraki/Mnemosyne".to_string(),
+                    report_output: String::new(),
+                    started_at: now.to_rfc3339(),
+                    completed_at: None,
+                    duration_secs: None,
+                    updated_at_epoch_ms: now.timestamp_millis(),
+                };
+                let _ = state.controller.upsert_agent_report(report).await;
+            }
+            let _ = state.controller.record_voice_intent(result.clone()).await;
+
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "voice",
+                "voice_intent_delegated",
+                result.agent_selected.as_deref(),
+                text,
+                "dispatched",
+                result.job_id.as_deref(),
+                start_ns,
+                true,
+            );
+
+            let slack = Arc::clone(&state.slack);
+            let slack_msg = format!(
+                "🎙️ *Commande Vocale Iris -> Amaraki/Mnemosyne*\n• *Instruction* : {}\n• *Agent* : `{}`\n• *Job* : `{}`\n• *Trace* : `{}`",
+                text,
+                result.agent_selected.as_deref().unwrap_or("amaraki-orchestrator"),
+                result.job_id.as_deref().unwrap_or("—"),
+                traceparent
+            );
+            tokio::spawn(async move {
+                let _ = slack.post_message(&slack_msg).await;
+            });
+
+            with_traceparent(Json(result).into_response(), &traceparent)
+        }
+        Err(err) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "voice",
+                "voice_intent_delegated",
+                Some("amaraki-orchestrator"),
+                text,
+                "error",
+                None,
+                start_ns,
+                false,
+            );
+            with_traceparent(
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({
+                        "error": err.to_string(),
+                        "traceparent": traceparent
+                    })),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
+    }
 }
 
 async fn get_printer3d_status(State(state): State<AppState>) -> impl IntoResponse {
@@ -792,14 +1046,23 @@ async fn post_printer3d_select_file(
     Json(serde_json::json!({ "success": ok }))
 }
 
-async fn trigger_cluster_diagnose(State(state): State<AppState>) -> impl IntoResponse {
+async fn trigger_cluster_diagnose(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
+) -> impl IntoResponse {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
     let _ = state.controller.select_screen("org-agents").await;
+    let prompt = "Diagnostic approfondi des pods, anomalies et santé du cluster jo3.";
     let res = state
         .amaraki
-        .trigger_agent(
+        .trigger_agent_with_trace(
             "agent-k8s-diagnostician",
-            "Diagnostic approfondi des pods, anomalies et santé du cluster jo3.",
+            prompt,
             Some("#ai"),
+            Some(&traceparent),
         )
         .await;
     let slack = Arc::clone(&state.slack);
@@ -811,27 +1074,72 @@ async fn trigger_cluster_diagnose(State(state): State<AppState>) -> impl IntoRes
             .await;
     });
     match res {
-        Ok(job_id) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "jobId": job_id })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Ok(job_id) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "cluster",
+                "cluster_diagnose",
+                Some("agent-k8s-diagnostician"),
+                prompt,
+                "dispatched",
+                Some(&job_id),
+                start_ns,
+                true,
+            );
+            with_traceparent(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "jobId": job_id, "traceparent": traceparent })),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
+        Err(e) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "cluster",
+                "cluster_diagnose",
+                Some("agent-k8s-diagnostician"),
+                prompt,
+                "error",
+                None,
+                start_ns,
+                false,
+            );
+            with_traceparent(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string(), "traceparent": traceparent })),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
     }
 }
 
-async fn trigger_cluster_remediate(State(state): State<AppState>) -> impl IntoResponse {
+async fn trigger_cluster_remediate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
+) -> impl IntoResponse {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
     let _ = state.controller.select_screen("org-agents").await;
+    let prompt = "Analyse les dérives GitOps et applications ArgoCD dégradées, puis applique les remédiations.";
     let res = state
         .amaraki
-        .trigger_agent(
+        .trigger_agent_with_trace(
             "opencode-cluster-remediator",
-            "Analyse les dérives GitOps et applications ArgoCD dégradées, puis applique les remédiations.",
+            prompt,
             Some("#ai"),
+            Some(&traceparent),
         )
         .await;
     let slack = Arc::clone(&state.slack);
@@ -843,16 +1151,52 @@ async fn trigger_cluster_remediate(State(state): State<AppState>) -> impl IntoRe
             .await;
     });
     match res {
-        Ok(job_id) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "jobId": job_id })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Ok(job_id) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "cluster",
+                "cluster_remediate",
+                Some("opencode-cluster-remediator"),
+                prompt,
+                "dispatched",
+                Some(&job_id),
+                start_ns,
+                true,
+            );
+            with_traceparent(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "success": true, "jobId": job_id, "traceparent": traceparent })),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
+        Err(e) => {
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "cluster",
+                "cluster_remediate",
+                Some("opencode-cluster-remediator"),
+                prompt,
+                "error",
+                None,
+                start_ns,
+                false,
+            );
+            with_traceparent(
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string(), "traceparent": traceparent })),
+                )
+                    .into_response(),
+                &traceparent,
+            )
+        }
     }
 }
 
@@ -1588,31 +1932,70 @@ struct HitlDecideReq {
     comment: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default = "default_audit_limit")]
+    limit: usize,
+}
+
+fn default_audit_limit() -> usize {
+    50
+}
+
+async fn get_audit_log(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> impl IntoResponse {
+    let limit = query.limit.clamp(1, 200);
+    match state.audit.read_recent(limit) {
+        Ok(entries) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "count": entries.len(),
+                "entries": entries,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn approve_hitl_decision(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     identity: Option<Extension<AuthIdentity>>,
     req: Option<Json<HitlDecideReq>>,
 ) -> impl IntoResponse {
-    handle_hitl_decision(state, id, true, identity, req.map(|Json(r)| r)).await
+    handle_hitl_decision(state, headers, id, true, identity, req.map(|Json(r)| r)).await
 }
 
 async fn reject_hitl_decision(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     identity: Option<Extension<AuthIdentity>>,
     req: Option<Json<HitlDecideReq>>,
 ) -> impl IntoResponse {
-    handle_hitl_decision(state, id, false, identity, req.map(|Json(r)| r)).await
+    handle_hitl_decision(state, headers, id, false, identity, req.map(|Json(r)| r)).await
 }
 
 async fn handle_hitl_decision(
     state: AppState,
+    headers: HeaderMap,
     id: String,
     approved: bool,
     identity: Option<Extension<AuthIdentity>>,
     req: Option<HitlDecideReq>,
 ) -> axum::response::Response {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
     let decided_by = decided_by_from_ext(identity.as_ref());
     let comment = req.and_then(|r| r.comment);
 
@@ -1624,19 +2007,44 @@ async fn handle_hitl_decision(
         Ok(decision) => {
             let amaraki = Arc::clone(&state.amaraki);
             let decision_for_cb = decision.clone();
+            let tp_for_cb = traceparent.clone();
             tokio::spawn(async move {
-                if let Err(err) = amaraki.submit_hitl_decision(&decision_for_cb).await {
+                if let Err(err) = amaraki
+                    .submit_hitl_decision_with_trace(&decision_for_cb, Some(&tp_for_cb))
+                    .await
+                {
                     warn!(id = %decision_for_cb.id, error = %err, "HITL callback notification failed (local decision recorded)");
                 }
             });
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "status": if approved { "approved" } else { "rejected" },
-                    "decision": decision,
-                })),
+            record_audit_and_otlp(
+                &state,
+                &trace_ctx,
+                identity.as_ref(),
+                "hitl",
+                if approved {
+                    "hitl_approve"
+                } else {
+                    "hitl_reject"
+                },
+                Some(&decision.id),
+                &decision.title,
+                if approved { "approved" } else { "rejected" },
+                None,
+                start_ns,
+                true,
+            );
+            with_traceparent(
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": if approved { "approved" } else { "rejected" },
+                        "traceparent": traceparent,
+                        "decision": decision,
+                    })),
+                )
+                    .into_response(),
+                &traceparent,
             )
-                .into_response()
         }
         Err(iris_core::IrisError::HitlDecisionNotFound(msg)) => (
             StatusCode::NOT_FOUND,
@@ -1673,13 +2081,32 @@ mod tests {
     }
 
     fn test_state(auth: AuthConfig, moshi_ws_url: String) -> AppState {
+        test_state_with_endpoints(auth, moshi_ws_url, None, None)
+    }
+
+    fn test_state_with_endpoints(
+        auth: AuthConfig,
+        moshi_ws_url: String,
+        amaraki_url: Option<String>,
+        otlp_url: Option<String>,
+    ) -> AppState {
         let controller =
             IrisController::new(JsonFileRepository::default_state(), Arc::new(InMemRepo));
         let mqtt = RumqttcAdapter::new(Arc::clone(&controller));
         let renderer = Arc::new(DashboardRenderer::from_env());
         let ender = Arc::new(EnderClient::from_env());
         let slack = Arc::new(SlackClient::from_env());
-        let amaraki = Arc::new(AmarakiClient::from_env());
+        let amaraki = Arc::new(match amaraki_url {
+            Some(url) => AmarakiClient::with_base_url(url),
+            None => AmarakiClient::from_env(),
+        });
+        let otlp = Arc::new(match otlp_url {
+            Some(url) => OtlpExporter::with_endpoint(url, None),
+            None => OtlpExporter::from_env(),
+        });
+        let audit = Arc::new(AuditLogger::new(
+            std::env::temp_dir().join(format!("iris-route-audit-{}.jsonl", Uuid::new_v4())),
+        ));
         AppState {
             controller,
             mqtt,
@@ -1687,6 +2114,8 @@ mod tests {
             ender,
             slack,
             amaraki,
+            otlp,
+            audit,
             auth,
             moshi_ws_url,
         }
@@ -1861,5 +2290,145 @@ mod tests {
             .unwrap();
         let bin_reply = client_ws.next().await.unwrap().unwrap();
         assert_eq!(bin_reply, TungsteniteMessage::Binary(pcm_sample.into()));
+    }
+
+    #[tokio::test]
+    async fn voice_intent_requires_confirmation_then_delegates_to_amaraki_with_otlp_and_audit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let amaraki_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let amaraki_addr = amaraki_listener.local_addr().unwrap();
+        let amaraki_req_log = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let amaraki_req_log_clone = Arc::clone(&amaraki_req_log);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = amaraki_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                amaraki_req_log_clone
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = r#"{"job_id":"job-v1-777","estimated_duration":30,"agent_selected":"mnemosyne-router"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let otlp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let otlp_addr = otlp_listener.local_addr().unwrap();
+        let otlp_req_log = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let otlp_req_log_clone = Arc::clone(&otlp_req_log);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = otlp_listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                otlp_req_log_clone
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let state = test_state_with_endpoints(
+            AuthConfig::for_tests(Some("voice-token"), None, false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+            Some(format!("http://{amaraki_addr}")),
+            Some(format!("http://{otlp_addr}/v1/traces")),
+        );
+        let audit_path = state.audit.path().to_path_buf();
+        let app = api_router(state);
+
+        let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let step1_req = Request::builder()
+            .method("POST")
+            .uri("/api/voice/intent")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer voice-token")
+            .header("traceparent", incoming_tp)
+            .body(Body::from(r#"{"text":"Analyse le cluster jo3"}"#))
+            .unwrap();
+        let step1_resp = app.clone().oneshot(step1_req).await.unwrap();
+        assert_eq!(step1_resp.status(), StatusCode::OK);
+        let step1_tp = step1_resp
+            .headers()
+            .get("traceparent")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(step1_tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+
+        let step1_body = axum::body::to_bytes(step1_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let step1_json: Value = serde_json::from_slice(&step1_body).unwrap();
+        assert_eq!(step1_json["requiresConfirmation"], true);
+        let conf_id = step1_json["confirmationId"].as_str().unwrap().to_string();
+        assert!(amaraki_req_log.lock().await.is_empty());
+
+        let step2_req = Request::builder()
+            .method("POST")
+            .uri("/api/voice/intent")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer voice-token")
+            .header("traceparent", &step1_tp)
+            .body(Body::from(format!(
+                r#"{{"text":"Analyse le cluster jo3","confirmed":true,"confirmationId":"{conf_id}"}}"#
+            )))
+            .unwrap();
+        let step2_resp = app.clone().oneshot(step2_req).await.unwrap();
+        assert_eq!(step2_resp.status(), StatusCode::OK);
+
+        let step2_body = axum::body::to_bytes(step2_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let step2_json: Value = serde_json::from_slice(&step2_body).unwrap();
+        assert_eq!(step2_json["requiresConfirmation"], false);
+        assert_eq!(step2_json["jobId"], "job-v1-777");
+        assert_eq!(step2_json["agentSelected"], "mnemosyne-router");
+
+        let amaraki_reqs = amaraki_req_log.lock().await.clone();
+        assert_eq!(amaraki_reqs.len(), 1);
+        assert!(amaraki_reqs[0].contains("POST /api/v1/trigger"));
+        assert!(amaraki_reqs[0].contains("4bf92f3577b34da6a3ce929d0e0e4736"));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let otlp_reqs = otlp_req_log.lock().await.clone();
+        assert!(!otlp_reqs.is_empty());
+        assert!(otlp_reqs
+            .iter()
+            .any(|r| r.contains("4bf92f3577b34da6a3ce929d0e0e4736")
+                && r.contains("iris.voice_intent_delegated")));
+
+        let audit_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/audit?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(audit_resp.status(), StatusCode::OK);
+        let audit_bytes = axum::body::to_bytes(audit_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let audit_json: Value = serde_json::from_slice(&audit_bytes).unwrap();
+        assert_eq!(audit_json["count"], 2);
+        assert_eq!(audit_json["entries"][0]["action"], "voice_intent_delegated");
+        assert_eq!(audit_json["entries"][0]["jobId"], "job-v1-777");
+        assert_eq!(
+            audit_json["entries"][1]["action"],
+            "voice_intent_confirmation_requested"
+        );
+
+        let _ = std::fs::remove_file(audit_path);
     }
 }
