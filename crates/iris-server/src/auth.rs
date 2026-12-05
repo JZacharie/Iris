@@ -1,7 +1,7 @@
 use std::env;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -278,17 +278,12 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     let headers = resp.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
-        "nosniff".parse().expect("valid header value"),
+        HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::X_FRAME_OPTIONS,
-        "DENY".parse().expect("valid header value"),
-    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,
-        "strict-origin-when-cross-origin"
-            .parse()
-            .expect("valid header value"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     resp
 }
