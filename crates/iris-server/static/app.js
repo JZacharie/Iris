@@ -80,11 +80,59 @@ function stopDashboardAutoRefresh() {
   }
 }
 
+let irisAuthState = { authEnabled: false, authenticated: true, role: null };
+
 async function api(path, method = "GET", body = null) {
-  const opts = { method, headers: { "Content-Type": "application/json" } };
+  const opts = {
+    method,
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" }
+  };
   if (body !== null) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
+  if (res.status === 401) {
+    irisAuthState.authenticated = false;
+    updateAuthButtonUi();
+    if (typeof openModal === "function") openModal("modal-auth");
+    try {
+      return await res.json();
+    } catch {
+      return { error: "Authentification requise (401)", auth_required: true };
+    }
+  }
   return res.json();
+}
+
+function updateAuthButtonUi() {
+  const btn = document.getElementById("btn-auth-status");
+  if (!btn) return;
+  if (!irisAuthState.authEnabled) {
+    btn.textContent = "🔓 Libre";
+    btn.classList.remove("primary");
+  } else if (irisAuthState.authenticated) {
+    btn.textContent = "🔓 Déverrouillé";
+    btn.classList.add("primary");
+  } else {
+    btn.textContent = "🔒 Verrouillé";
+    btn.classList.remove("primary");
+  }
+}
+
+async function refreshAuthStatus() {
+  try {
+    const res = await fetch("/api/auth/status", { credentials: "same-origin" });
+    if (res.ok) {
+      const data = await res.json();
+      irisAuthState = {
+        authEnabled: Boolean(data.auth_enabled),
+        authenticated: Boolean(data.authenticated),
+        role: data.role || null
+      };
+      updateAuthButtonUi();
+    }
+  } catch (err) {
+    console.warn("Auth status check failed:", err);
+  }
 }
 
 let lastReloadCounter = null;
@@ -128,6 +176,19 @@ function render(snap) {
   renderHud(snap);
   renderAlert(snap.activeAlert);
   renderStage(snap);
+  updateHitlBadge(snap);
+}
+
+function updateHitlBadge(snap) {
+  const badge = document.getElementById("hitl-nav-badge");
+  if (!badge) return;
+  const pendingCount = (snap?.hitlDecisions || []).filter((d) => d.status === "pending").length;
+  if (pendingCount > 0) {
+    badge.textContent = String(pendingCount);
+    badge.style.display = "inline-block";
+  } else {
+    badge.style.display = "none";
+  }
 }
 
 const SCREEN_ICONS = {
@@ -739,6 +800,8 @@ function renderOrgAgents(stage, snap) {
         </div>
       ` : ""}
 
+      ${renderHitlConsoleHtml(snap)}
+
       <div class="kpi-grid-4">
         <div class="kpi-card">
           <div class="kpi-label"><span>Missions & Upgrades</span><span>🤖</span></div>
@@ -825,6 +888,8 @@ function renderOrgAgents(stage, snap) {
       renderOrgAgents(stage, currentSnapshot || snap);
     };
   }
+
+  bindHitlConsoleEvents(stage, snap);
 
   const btnLaunchUpgrade = document.getElementById("btn-launch-pr-upgrade");
   if (btnLaunchUpgrade) {
@@ -3288,6 +3353,107 @@ if (!clockTimer) {
   }, 1000);
 }
 
+function renderHitlConsoleHtml(snap) {
+  const decisions = snap.hitlDecisions || [];
+  const pending = decisions.filter((d) => d.status === "pending");
+  const recent = decisions.filter((d) => d.status !== "pending").slice(0, 5);
+
+  return `
+    <div class="card" id="hitl-console-card" style="margin-bottom:16px;border-left:4px solid ${pending.length ? "#f59e0b" : "var(--ok)"};">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0;">🛡️ Console d'approbation HITL AI-DLC ${pending.length ? `<span style="background:#f59e0b;color:#0f172a;border-radius:999px;padding:2px 8px;font-size:12px;margin-left:6px;">${pending.length} en attente</span>` : ""}</h3>
+          <div style="color:var(--muted);font-size:12px;">Validation humaine tracée des plans Inception & remédiations Operations (Amaraki / Mnemosyne)</div>
+        </div>
+        <button class="btn" id="btn-hitl-refresh">↻ Rafraîchir HITL</button>
+      </div>
+
+      ${pending.length ? pending.map((d) => `
+        <div class="card" style="background:rgba(15,23,42,0.55);margin-bottom:10px;border:1px solid rgba(245,158,11,0.4);">
+          <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:6px;">
+            <div>
+              <strong style="font-size:15px;">${escapeHtml(d.title)}</strong>
+              <div style="color:var(--muted);font-size:12px;margin-top:2px;">
+                Source: <strong>${escapeHtml(d.source || "amaraki")}</strong> • Phase: <strong>${escapeHtml(d.phase || "Operations")}</strong> • Agent: <strong>${escapeHtml(d.agentName || "—")}</strong>${d.targetRepo ? ` • Repo: <strong>${escapeHtml(d.targetRepo)}</strong>` : ""}
+              </div>
+            </div>
+            <span class="badge" style="background:#f59e0b;color:#0f172a;">PENDING</span>
+          </div>
+          ${d.proposedPlan ? `<div style="font-size:13px;margin:6px 0;"><strong>Plan proposé :</strong> ${escapeHtml(d.proposedPlan)}</div>` : ""}
+          ${d.impact ? `<div style="font-size:13px;margin:4px 0;color:#fbbf24;"><strong>Impact :</strong> ${escapeHtml(d.impact)}</div>` : ""}
+          ${d.diffSummary ? `<pre style="background:rgba(2,6,23,0.7);padding:8px;border-radius:6px;font-size:12px;overflow:auto;max-height:140px;margin:6px 0;">${escapeHtml(d.diffSummary)}</pre>` : ""}
+          <div class="row" style="gap:8px;margin-top:8px;">
+            <input class="hitl-comment-input" data-hitl-id="${escapeHtml(d.id)}" placeholder="Commentaire de validation (optionnel)" style="flex:1;" />
+            <button class="btn ok hitl-approve-btn" data-hitl-id="${escapeHtml(d.id)}">✅ Approuver</button>
+            <button class="btn danger hitl-reject-btn" data-hitl-id="${escapeHtml(d.id)}">❌ Rejeter</button>
+          </div>
+        </div>
+      `).join("") : `<div style="color:var(--muted);font-size:13px;padding:6px 0;">Aucune décision AI-DLC en attente d'approbation.</div>`}
+
+      ${recent.length ? `
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Décisions récentes</div>
+          ${recent.map((d) => `
+            <div class="row" style="justify-content:space-between;font-size:12px;padding:3px 0;">
+              <span>${d.status === "approved" ? "✅" : "❌"} <strong>${escapeHtml(d.title)}</strong> (${escapeHtml(d.source || "amaraki")})</span>
+              <span style="color:var(--muted);">${escapeHtml(d.decidedBy || "operator")} • ${escapeHtml(formatShortNewsDate(d.decidedAt || d.createdAt) || "")}${d.decisionComment ? ` — "${escapeHtml(d.decisionComment)}"` : ""}</span>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+    </div>
+  `;
+}
+
+function bindHitlConsoleEvents(stage, snap) {
+  const btnRefreshHitl = document.getElementById("btn-hitl-refresh");
+  if (btnRefreshHitl) {
+    btnRefreshHitl.onclick = async () => {
+      btnRefreshHitl.disabled = true;
+      try {
+        await api("/api/hitl/decisions?refresh=true");
+        const fresh = await api("/api/state");
+        if (fresh && fresh.screens) {
+          currentSnapshot = fresh;
+          render(fresh);
+        }
+      } finally {
+        btnRefreshHitl.disabled = false;
+      }
+    };
+  }
+
+  stage.querySelectorAll(".hitl-approve-btn, .hitl-reject-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const id = btn.getAttribute("data-hitl-id");
+      const action = btn.classList.contains("hitl-approve-btn") ? "approve" : "reject";
+      const commentInput = stage.querySelector(`.hitl-comment-input[data-hitl-id="${CSS.escape(id)}"]`);
+      const comment = commentInput ? commentInput.value.trim() : "";
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/hitl/decisions/${encodeURIComponent(id)}/${action}`, "POST", { comment: comment || null });
+        if (res?.error) {
+          agentTriggerStatusMsg = `❌ HITL ${action}: ${res.error}`;
+        } else {
+          agentTriggerStatusMsg = action === "approve"
+            ? `✅ Décision "${res?.decision?.title || id}" approuvée et tracée.`
+            : `❌ Décision "${res?.decision?.title || id}" rejetée et tracée.`;
+        }
+        const fresh = await api("/api/state");
+        if (fresh && fresh.screens) {
+          currentSnapshot = fresh;
+          render(fresh);
+        } else {
+          renderOrgAgents(stage, currentSnapshot || snap);
+        }
+      } catch (err) {
+        agentTriggerStatusMsg = `❌ Erreur HITL: ${err?.message || err}`;
+        renderOrgAgents(stage, currentSnapshot || snap);
+      }
+    };
+  });
+}
+
 // ==================== TABLET WAKE LOCK & APP INIT ====================
 let screenWakeLock = null;
 async function requestWakeLock() {
@@ -3321,6 +3487,13 @@ async function initIris() {
   });
 
   try {
+    initAuthUi();
+    await refreshAuthStatus();
+  } catch (err) {
+    console.warn("Auth UI init error:", err);
+  }
+
+  try {
     const snap = await api("/api/state");
     if (snap && snap.screens) {
       currentSnapshot = snap;
@@ -3344,4 +3517,44 @@ if (document.readyState === "loading") {
   document.addEventListener("DOMContentLoaded", initIris);
 } else {
   initIris();
+}
+
+function initAuthUi() {
+  const btnStatus = document.getElementById("btn-auth-status");
+  const btnLogin = document.getElementById("btn-auth-login");
+  const btnLogout = document.getElementById("btn-auth-logout");
+  const errEl = document.getElementById("auth-error-msg");
+
+  if (btnStatus) {
+    btnStatus.onclick = () => openModal("modal-auth");
+  }
+  if (btnLogin) {
+    btnLogin.onclick = async () => {
+      const pin = document.getElementById("input-auth-pin")?.value || "";
+      const token = document.getElementById("input-auth-token")?.value || "";
+      if (errEl) errEl.textContent = "";
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: pin || null, token: token || null })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.authenticated) {
+        if (errEl) errEl.textContent = data.error || "Échec de l'authentification";
+        return;
+      }
+      if (document.getElementById("input-auth-pin")) document.getElementById("input-auth-pin").value = "";
+      if (document.getElementById("input-auth-token")) document.getElementById("input-auth-token").value = "";
+      await refreshAuthStatus();
+      closeModal("modal-auth");
+    };
+  }
+  if (btnLogout) {
+    btnLogout.onclick = async () => {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+      await refreshAuthStatus();
+      closeModal("modal-auth");
+    };
+  }
 }

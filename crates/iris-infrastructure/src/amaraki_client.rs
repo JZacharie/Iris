@@ -2,8 +2,9 @@ use std::env;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use iris_core::{AgentUpgradeReport, IrisError, Result};
+use iris_core::{AgentUpgradeReport, HitlDecision, HitlDecisionStatus, IrisError, Result};
 use serde::Deserialize;
+use tracing::warn;
 
 const DEFAULT_AMARAKI_URL: &str = "http://amaraki.amaraki.svc.cluster.local";
 
@@ -53,8 +54,9 @@ struct TriggerResponse {
 
 pub struct AmarakiClient {
     base_url: String,
-    user: String,
-    password: String,
+    mnemosyne_url: Option<String>,
+    user: Option<String>,
+    password: Option<String>,
     http: reqwest::Client,
 }
 
@@ -64,26 +66,37 @@ impl AmarakiClient {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_AMARAKI_URL.to_string());
+        let mnemosyne_url = env::var("IRIS_MNEMOSYNE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
         let user = env::var("IRIS_AMARAKI_USER")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "admin".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let password = env::var("IRIS_AMARAKI_PASSWORD")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "section9".to_string());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
-            .danger_accept_invalid_certs(true)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
             base_url: base_url.trim_end_matches('/').to_string(),
+            mnemosyne_url,
             user,
             password,
             http,
+        }
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match (&self.user, &self.password) {
+            (Some(user), Some(password)) => req.basic_auth(user, Some(password)),
+            _ => req,
         }
     }
 
@@ -104,9 +117,7 @@ impl AmarakiClient {
 
         let stats_url = format!("{}/api/dashboard/stats", self.base_url);
         let resp = self
-            .http
-            .get(&stats_url)
-            .basic_auth(&self.user, Some(&self.password))
+            .apply_auth(self.http.get(&stats_url))
             .send()
             .await
             .map_err(|e| IrisError::Persistence(format!("Amaraki GET {stats_url} failed: {e}")))?;
@@ -140,9 +151,7 @@ impl AmarakiClient {
         });
 
         let resp = self
-            .http
-            .post(&url)
-            .basic_auth(&self.user, Some(&self.password))
+            .apply_auth(self.http.post(&url))
             .json(&payload)
             .send()
             .await
@@ -168,6 +177,142 @@ impl AmarakiClient {
 
         Ok(parsed.job_id.unwrap_or_else(|| "spawned".to_string()))
     }
+
+    pub async fn fetch_pending_decisions(&self) -> Result<Vec<HitlDecision>> {
+        let mut all = Vec::new();
+        let mut sources = vec![("amaraki", format!("{}/api/hitl/pending", self.base_url))];
+        if let Some(mnemosyne) = &self.mnemosyne_url {
+            sources.push(("mnemosyne", format!("{mnemosyne}/api/hitl/pending")));
+        }
+
+        for (source_name, url) in sources {
+            let Ok(resp) = self.apply_auth(self.http.get(&url)).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(body) = resp.text().await else {
+                continue;
+            };
+            match parse_hitl_decisions_json(&body, source_name) {
+                Ok(items) => all.extend(items),
+                Err(err) => warn!(%url, error = %err, "Failed to parse HITL decisions"),
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn submit_hitl_decision(&self, decision: &HitlDecision) -> Result<()> {
+        let url = decision
+            .callback_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/api/hitl/{}/decide", self.base_url, decision.id));
+
+        let payload = serde_json::json!({
+            "id": decision.id,
+            "status": decision.status,
+            "decided_by": decision.decided_by,
+            "comment": decision.decision_comment,
+            "decided_at": decision.decided_at,
+        });
+
+        let resp = self
+            .apply_auth(self.http.post(&url))
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| IrisError::Persistence(format!("HITL callback {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(IrisError::Persistence(format!(
+                "HITL callback {url} returned {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct RawHitlEnvelope {
+    #[serde(default)]
+    decisions: Vec<RawHitlDecision>,
+    #[serde(default)]
+    pending: Vec<RawHitlDecision>,
+}
+
+#[derive(Deserialize)]
+struct RawHitlDecision {
+    id: String,
+    #[serde(default)]
+    source: String,
+    title: String,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    agent_name: String,
+    #[serde(default)]
+    proposed_plan: String,
+    #[serde(default)]
+    impact: String,
+    #[serde(default)]
+    diff_summary: String,
+    #[serde(default)]
+    target_repo: Option<String>,
+    #[serde(default)]
+    status: Option<HitlDecisionStatus>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    callback_url: Option<String>,
+}
+
+pub fn parse_hitl_decisions_json(body: &str, default_source: &str) -> Result<Vec<HitlDecision>> {
+    let raw_items: Vec<RawHitlDecision> = if let Ok(list) = serde_json::from_str(body) {
+        list
+    } else {
+        let env: RawHitlEnvelope = serde_json::from_str(body)
+            .map_err(|e| IrisError::Persistence(format!("Invalid HITL JSON: {e}")))?;
+        if !env.decisions.is_empty() {
+            env.decisions
+        } else {
+            env.pending
+        }
+    };
+
+    Ok(raw_items
+        .into_iter()
+        .map(|item| HitlDecision {
+            id: item.id,
+            source: if item.source.trim().is_empty() {
+                default_source.to_string()
+            } else {
+                item.source
+            },
+            title: item.title,
+            phase: if item.phase.trim().is_empty() {
+                "Operations".to_string()
+            } else {
+                item.phase
+            },
+            agent_name: item.agent_name,
+            proposed_plan: item.proposed_plan,
+            impact: item.impact,
+            diff_summary: item.diff_summary,
+            target_repo: item.target_repo,
+            status: item.status.unwrap_or(HitlDecisionStatus::Pending),
+            decided_by: None,
+            decision_comment: None,
+            created_at: if item.created_at.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                item.created_at
+            },
+            decided_at: None,
+            callback_url: item.callback_url,
+        })
+        .collect())
 }
 
 impl Default for AmarakiClient {
@@ -284,5 +429,35 @@ mod tests {
         assert_eq!(reports[0].id, "antigravity-dev-99");
         assert!(!reports[0].is_real_success);
         assert_eq!(reports[0].prompt, "Dev feature X");
+    }
+
+    #[test]
+    fn from_env_has_no_hardcoded_default_credentials() {
+        let client = AmarakiClient::from_env();
+        assert_ne!(client.user.as_deref(), Some("admin"));
+        assert_ne!(client.password.as_deref(), Some("section9"));
+    }
+
+    #[test]
+    fn parses_hitl_decisions_envelope() {
+        let json = r#"{
+            "decisions": [
+                {
+                    "id": "hitl-42",
+                    "title": "Scale worker pool",
+                    "phase": "Inception",
+                    "agent_name": "agent-k8s-diagnostician",
+                    "proposed_plan": "Increase replicas from 2 to 4",
+                    "impact": "+512Mi RAM",
+                    "diff_summary": "replicas: 2 -> 4",
+                    "target_repo": "JZacharie/Kusanagi"
+                }
+            ]
+        }"#;
+        let items = parse_hitl_decisions_json(json, "amaraki").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "hitl-42");
+        assert_eq!(items[0].source, "amaraki");
+        assert_eq!(items[0].status, HitlDecisionStatus::Pending);
     }
 }

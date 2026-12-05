@@ -5,10 +5,11 @@ use chrono::Utc;
 use iris_core::{
     ActiveAlert, AgentUpgradeReport, BarthesState, ClusterStatus, CommsStatus,
     DashboardUrlFormatter, DeckActionEvent, DeckActionKind, DeckButton, DisplayScreen, DriveOrder,
-    EcoleDirecteStatus, GitHubPrSummary, HomeAssistantData, InfraStatus, IrisCommand,
-    IrisPersistedState, IrisSettings, IrisSnapshot, KusanagiInfraData, MqttCommandParser,
-    MqttConnectionState, OrgEvent, OrgFeedData, OrgMail, OrgNote, PcTelemetry, Printer3DStatus,
-    Result, ScreenType, ShoppingItem, SlackMessageItem, VoiceIntentResult, WeatherForecast,
+    EcoleDirecteStatus, GitHubPrSummary, HitlDecision, HitlDecisionStatus, HomeAssistantData,
+    InfraStatus, IrisCommand, IrisError, IrisPersistedState, IrisSettings, IrisSnapshot,
+    KusanagiInfraData, MqttCommandParser, MqttConnectionState, OrgEvent, OrgFeedData, OrgMail,
+    OrgNote, PcTelemetry, Printer3DStatus, Result, ScreenType, ShoppingItem, SlackMessageItem,
+    VoiceIntentResult, WeatherForecast,
 };
 use tokio::sync::{broadcast, RwLock};
 use tracing::{info, warn};
@@ -30,6 +31,7 @@ struct InnerState {
     shopping_list: Vec<ShoppingItem>,
     drive_orders: Vec<DriveOrder>,
     agent_reports: Vec<AgentUpgradeReport>,
+    hitl_decisions: Vec<HitlDecision>,
     infra: InfraStatus,
     home_assistant: Option<HomeAssistantData>,
     ecoledirecte: Option<EcoleDirecteStatus>,
@@ -73,6 +75,7 @@ impl InnerState {
             shopping_list: persisted.shopping_list,
             drive_orders: persisted.drive_orders,
             agent_reports: persisted.agent_reports,
+            hitl_decisions: persisted.hitl_decisions,
             infra: InfraStatus::default(),
             home_assistant: None,
             ecoledirecte: None,
@@ -104,6 +107,7 @@ impl InnerState {
             shopping_list: self.shopping_list.clone(),
             drive_orders: self.drive_orders.clone(),
             agent_reports: self.agent_reports.clone(),
+            hitl_decisions: self.hitl_decisions.clone(),
             settings: self.settings.clone(),
             active_screen_id: self.active_screen.as_ref().map(|s| s.id.clone()),
         }
@@ -153,6 +157,7 @@ impl InnerState {
             infra: self.infra.clone(),
             home_assistant: self.home_assistant.clone(),
             agent_reports: self.agent_reports.clone(),
+            hitl_decisions: self.hitl_decisions.clone(),
             printer3d: self.printer3d.clone(),
             last_voice_intent: self.last_voice_intent.clone(),
             deck_buttons: self.deck_buttons.clone(),
@@ -714,6 +719,83 @@ impl IrisController {
         }
     }
 
+    pub async fn upsert_hitl_decision(&self, mut decision: HitlDecision) -> IrisSnapshot {
+        if decision.id.trim().is_empty() {
+            decision.id = Uuid::new_v4().to_string();
+        }
+        if decision.created_at.trim().is_empty() {
+            decision.created_at = Utc::now().to_rfc3339();
+        }
+        let (snapshot, persisted) = {
+            let mut state = self.inner.write().await;
+            upsert_hitl_decision_in_list(&mut state.hitl_decisions, decision, false);
+            sort_and_trim_hitl_decisions(&mut state.hitl_decisions);
+            (state.snapshot(), state.to_persisted())
+        };
+        self.persist_and_broadcast(&persisted, &snapshot).await;
+        snapshot
+    }
+
+    pub async fn merge_hitl_decisions(&self, decisions: Vec<HitlDecision>) -> IrisSnapshot {
+        let changed = {
+            let mut state = self.inner.write().await;
+            let previous = state.hitl_decisions.clone();
+            for mut decision in decisions {
+                if decision.created_at.trim().is_empty() {
+                    decision.created_at = Utc::now().to_rfc3339();
+                }
+                upsert_hitl_decision_in_list(&mut state.hitl_decisions, decision, true);
+            }
+            sort_and_trim_hitl_decisions(&mut state.hitl_decisions);
+            if state.hitl_decisions == previous {
+                None
+            } else {
+                Some((state.snapshot(), state.to_persisted()))
+            }
+        };
+        match changed {
+            Some((snapshot, persisted)) => {
+                self.persist_and_broadcast(&persisted, &snapshot).await;
+                snapshot
+            }
+            None => self.snapshot().await,
+        }
+    }
+
+    pub async fn decide_hitl(
+        &self,
+        id: &str,
+        approved: bool,
+        decided_by: &str,
+        comment: Option<String>,
+    ) -> Result<HitlDecision> {
+        let (updated, snapshot, persisted) = {
+            let mut state = self.inner.write().await;
+            let Some(item) = state.hitl_decisions.iter_mut().find(|d| d.id == id) else {
+                return Err(IrisError::HitlDecisionNotFound(id.to_string()));
+            };
+            if item.status != HitlDecisionStatus::Pending {
+                return Err(IrisError::InvalidConfig(format!(
+                    "Décision HITL déjà traitée ({:?})",
+                    item.status
+                )));
+            }
+            item.status = if approved {
+                HitlDecisionStatus::Approved
+            } else {
+                HitlDecisionStatus::Rejected
+            };
+            item.decided_by = Some(decided_by.to_string());
+            item.decision_comment = comment.filter(|c| !c.trim().is_empty());
+            item.decided_at = Some(Utc::now().to_rfc3339());
+            let cloned = item.clone();
+            sort_and_trim_hitl_decisions(&mut state.hitl_decisions);
+            (cloned, state.snapshot(), state.to_persisted())
+        };
+        self.persist_and_broadcast(&persisted, &snapshot).await;
+        Ok(updated)
+    }
+
     pub async fn set_cluster_status(&self, cluster: ClusterStatus) -> IrisSnapshot {
         let snapshot = {
             let mut state = self.inner.write().await;
@@ -1160,6 +1242,34 @@ fn sort_and_trim_agent_reports(list: &mut Vec<AgentUpgradeReport>) {
     }
 }
 
+fn upsert_hitl_decision_in_list(
+    decisions: &mut Vec<HitlDecision>,
+    incoming: HitlDecision,
+    preserve_local_decision: bool,
+) {
+    if let Some(existing) = decisions.iter_mut().find(|d| d.id == incoming.id) {
+        if preserve_local_decision && existing.status != HitlDecisionStatus::Pending {
+            return;
+        }
+        *existing = incoming;
+    } else {
+        decisions.push(incoming);
+    }
+}
+
+fn sort_and_trim_hitl_decisions(decisions: &mut Vec<HitlDecision>) {
+    decisions.sort_by(|a, b| {
+        let a_pending = a.status == HitlDecisionStatus::Pending;
+        let b_pending = b.status == HitlDecisionStatus::Pending;
+        b_pending
+            .cmp(&a_pending)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    if decisions.len() > 50 {
+        decisions.truncate(50);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,6 +1319,7 @@ mod tests {
             shopping_list: vec![],
             drive_orders: vec![],
             agent_reports: vec![],
+            hitl_decisions: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }
@@ -1352,5 +1463,49 @@ mod tests {
         assert_eq!(snap2.agent_reports[0].id, "antigravity-dev-2");
         assert_eq!(snap2.agent_reports[1].id, "antigravity-pr-updater-1");
         assert_eq!(snap2.agent_reports[1].report_output, "PR #12 updated");
+    }
+
+    #[tokio::test]
+    async fn hitl_decision_lifecycle_approve_reject_and_merge() {
+        let controller = IrisController::new(sample_state(), Arc::new(InMemoryRepo));
+        let d1 = HitlDecision {
+            id: "gate-1".to_string(),
+            source: "amaraki".to_string(),
+            title: "Deploy Iris Auth".to_string(),
+            phase: "Operations".to_string(),
+            agent_name: "agent-issue-delivery".to_string(),
+            proposed_plan: "Rollout v0.3".to_string(),
+            impact: "Restart iris pod".to_string(),
+            diff_summary: "+200/-10".to_string(),
+            target_repo: Some("JZacharie/Iris".to_string()),
+            status: HitlDecisionStatus::Pending,
+            decided_by: None,
+            decision_comment: None,
+            created_at: "2026-12-05T06:00:00Z".to_string(),
+            decided_at: None,
+            callback_url: None,
+        };
+        controller.upsert_hitl_decision(d1.clone()).await;
+
+        let approved = controller
+            .decide_hitl("gate-1", true, "joseph", Some("LGTM".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(approved.status, HitlDecisionStatus::Approved);
+        assert_eq!(approved.decided_by.as_deref(), Some("joseph"));
+        assert_eq!(approved.decision_comment.as_deref(), Some("LGTM"));
+        assert!(approved.decided_at.is_some());
+
+        // Second decision on already-approved gate must fail
+        let err = controller
+            .decide_hitl("gate-1", false, "joseph", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("déjà traitée"));
+
+        // Merging upstream pending copy must not overwrite local approved decision
+        let snap = controller.merge_hitl_decisions(vec![d1]).await;
+        assert_eq!(snap.hitl_decisions.len(), 1);
+        assert_eq!(snap.hitl_decisions[0].status, HitlDecisionStatus::Approved);
     }
 }

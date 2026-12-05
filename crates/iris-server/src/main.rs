@@ -1,18 +1,21 @@
 mod assets;
+mod auth;
 mod config;
 mod org_sync;
 mod routes;
 
 use std::sync::Arc;
 
+use axum::http::{header, HeaderName, HeaderValue, Method};
 use iris_application::{IrisController, StateRepository};
 use iris_infrastructure::{DashboardRenderer, JsonFileRepository, RumqttcAdapter};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use crate::assets::serve_static;
+use crate::auth::{security_headers, AuthConfig};
 use crate::config::ServerConfig;
 use crate::routes::{api_router, AppState};
 
@@ -55,6 +58,11 @@ async fn main() -> anyhow::Result<()> {
     let ender = Arc::new(iris_infrastructure::EnderClient::from_env());
     let slack = Arc::new(iris_infrastructure::SlackClient::from_env());
     let amaraki = Arc::new(iris_infrastructure::AmarakiClient::from_env());
+    let auth = AuthConfig::from_env();
+    let moshi_ws_url = std::env::var("IRIS_MOSHI_WS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "ws://moshi.moshi.svc.cluster.local:8998/ws".to_string());
 
     let app_state = AppState {
         controller,
@@ -63,15 +71,42 @@ async fn main() -> anyhow::Result<()> {
         ender,
         slack,
         amaraki,
+        auth,
+        moshi_ws_url,
     };
+
+    let cors = build_cors_layer();
 
     let app = api_router(app_state)
         .fallback(serve_static)
-        .layer(CorsLayer::permissive())
+        .layer(cors)
+        .layer(axum::middleware::from_fn(security_headers))
         .layer(TraceLayer::new_for_http());
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen_addr).await?;
     info!(addr = %cfg.listen_addr, "Iris Rust server listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn build_cors_layer() -> CorsLayer {
+    let raw_origins = std::env::var("IRIS_ALLOWED_ORIGINS").unwrap_or_else(|_| {
+        "https://iris.zacharie.org,http://localhost:8080,http://127.0.0.1:8080".to_string()
+    });
+    let origins: Vec<HeaderValue> = raw_origins
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("x-iris-pin"),
+        ])
+        .allow_credentials(true)
 }
