@@ -29,6 +29,7 @@ impl JsonFileRepository {
             shopping_list: vec![],
             drive_orders: vec![],
             agent_reports: vec![],
+            hitl_decisions: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }

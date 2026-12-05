@@ -145,7 +145,6 @@ impl KusanagiClient {
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
-            .danger_accept_invalid_certs(true)
             .build()
             .unwrap_or_default();
 
@@ -442,9 +441,12 @@ pub async fn trigger_proxmox_updates() -> Result<u32> {
         ));
     }
 
+    let allow_insecure_proxmox = env::var("IRIS_PROXMOX_TLS_INSECURE")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
-        .danger_accept_invalid_certs(true)
+        .danger_accept_invalid_certs(allow_insecure_proxmox)
         .build()
         .unwrap_or_default();
 

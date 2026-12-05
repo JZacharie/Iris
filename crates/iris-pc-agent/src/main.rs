@@ -22,11 +22,23 @@ async fn main() -> anyhow::Result<()> {
     let active_model =
         env::var("ANTIGRAVITY_MODEL").unwrap_or_else(|_| "Gemini 4 Hydrogen".to_string());
 
+    let api_token = env::var("IRIS_API_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     info!(%server_url, "Iris PC Agent started");
+
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = &api_token {
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")) {
+            default_headers.insert(reqwest::header::AUTHORIZATION, val);
+        }
+    }
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
-        .danger_accept_invalid_certs(true)
+        .default_headers(default_headers)
         .build()
         .unwrap_or_default();
     let mut sys = System::new_all();

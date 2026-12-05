@@ -8,6 +8,9 @@ pub enum IrisError {
     #[error("note not found: {0}")]
     NoteNotFound(String),
 
+    #[error("hitl decision not found: {0}")]
+    HitlDecisionNotFound(String),
+
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 

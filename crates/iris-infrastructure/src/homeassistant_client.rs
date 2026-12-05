@@ -50,7 +50,6 @@ impl HomeAssistantClient {
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
-            .danger_accept_invalid_certs(true)
             .build()
             .unwrap_or_default();
 

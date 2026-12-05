@@ -755,6 +755,48 @@ pub struct AgentUpgradeReport {
     pub updated_at_epoch_ms: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HitlDecisionStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HitlDecision {
+    pub id: String,
+    #[serde(default)]
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub proposed_plan: String,
+    #[serde(default)]
+    pub impact: String,
+    #[serde(default)]
+    pub diff_summary: String,
+    #[serde(default)]
+    pub target_repo: Option<String>,
+    #[serde(default)]
+    pub status: HitlDecisionStatus,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    #[serde(default)]
+    pub decision_comment: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub decided_at: Option<String>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IrisPersistedState {
@@ -774,6 +816,8 @@ pub struct IrisPersistedState {
     pub drive_orders: Vec<DriveOrder>,
     #[serde(default)]
     pub agent_reports: Vec<AgentUpgradeReport>,
+    #[serde(default)]
+    pub hitl_decisions: Vec<HitlDecision>,
     pub settings: IrisSettings,
     pub active_screen_id: Option<String>,
 }
@@ -919,6 +963,8 @@ pub struct IrisSnapshot {
     pub home_assistant: Option<HomeAssistantData>,
     #[serde(default)]
     pub agent_reports: Vec<AgentUpgradeReport>,
+    #[serde(default)]
+    pub hitl_decisions: Vec<HitlDecision>,
     #[serde(default)]
     pub printer3d: Option<Printer3DStatus>,
     #[serde(default)]

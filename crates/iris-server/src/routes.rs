@@ -1,17 +1,19 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
 use iris_application::IrisController;
 use iris_core::{
     ActiveAlert, AgentUpgradeReport, AlertSeverity, CommsStatus, DeckButton, DisplayScreen,
-    DriveOrder, IrisSettings, IrisSnapshot, OrgEvent, OrgMail, PcTelemetry, ScreenType,
-    ShoppingItem,
+    DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings, IrisSnapshot, OrgEvent, OrgMail,
+    PcTelemetry, ScreenType, ShoppingItem,
 };
 use iris_infrastructure::{
     AmarakiClient, DashboardRenderer, EnderClient, ParsedVoiceAction, RumqttcAdapter, SlackClient,
@@ -20,7 +22,14 @@ use iris_infrastructure::{
 use prometheus::{Encoder, TextEncoder};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
+use tracing::{debug, warn};
 use uuid::Uuid;
+
+use crate::auth::{
+    auth_login, auth_logout, auth_status, decided_by_from_ext, require_auth, AuthConfig,
+    AuthIdentity,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,16 +39,33 @@ pub struct AppState {
     pub ender: Arc<EnderClient>,
     pub slack: Arc<SlackClient>,
     pub amaraki: Arc<AmarakiClient>,
+    pub auth: AuthConfig,
+    pub moshi_ws_url: String,
 }
 
 pub fn api_router(state: AppState) -> Router {
-    Router::new()
+    let public_routes = Router::new()
         .route("/api/health", get(health))
         .route("/metrics", get(metrics))
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/api/renders/{id}", get(get_screen_render))
-        .route("/api/renders/{id}/refresh", post(refresh_screen_render))
         .route("/api/renders/{id}/meta", get(get_render_meta))
         .route("/api/state", get(get_state))
+        .route("/api/agents/reports", get(get_agent_reports))
+        .route("/api/printer3d/status", get(get_printer3d_status))
+        .route(
+            "/api/printer3d/camera/snapshot",
+            get(get_printer3d_camera_snapshot),
+        )
+        .route("/api/section9/actions", get(get_section9_actions))
+        .route("/api/hitl/decisions", get(get_hitl_decisions))
+        .route("/ws", get(ws_handler))
+        .route("/ws/pc", get(ws_pc_handler));
+
+    let protected_routes = Router::new()
+        .route("/api/renders/{id}/refresh", post(refresh_screen_render))
         .route("/api/screen/select", post(select_screen))
         .route("/api/screen/next", post(next_screen))
         .route("/api/screen/prev", post(prev_screen))
@@ -66,17 +92,9 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/home/cleardrive/{id}", delete(delete_drive_order))
         .route("/api/pc/telemetry", post(update_pc_telemetry))
         .route("/api/infra/proxmox/update", post(update_proxmox_vms))
-        .route(
-            "/api/agents/reports",
-            get(get_agent_reports).post(post_agent_report),
-        )
+        .route("/api/agents/reports", post(post_agent_report))
         .route("/api/agents/trigger", post(trigger_amaraki_agent))
         .route("/api/voice/intent", post(post_voice_intent))
-        .route("/api/printer3d/status", get(get_printer3d_status))
-        .route(
-            "/api/printer3d/camera/snapshot",
-            get(get_printer3d_camera_snapshot),
-        )
         .route("/api/printer3d/job", post(post_printer3d_job))
         .route(
             "/api/printer3d/files/select",
@@ -96,13 +114,23 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/deck/buttons/{id}", delete(delete_deck_button))
         .route("/api/settings", post(update_settings))
         .route("/api/reload", post(request_reload))
-        // Wave 2 — Section 9 (#2 #3 #4)
-        .route("/api/section9/actions", get(get_section9_actions))
         .route("/api/agent/notify", post(post_agent_notify))
+        .route("/api/hitl/decisions", post(create_hitl_decision))
+        .route(
+            "/api/hitl/decisions/{id}/approve",
+            post(approve_hitl_decision),
+        )
+        .route(
+            "/api/hitl/decisions/{id}/reject",
+            post(reject_hitl_decision),
+        )
         .route("/ws/moshi", get(ws_moshi_proxy_handler))
-        .route("/ws", get(ws_handler))
-        .route("/ws/pc", get(ws_pc_handler))
-        .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ));
+
+    public_routes.merge(protected_routes).with_state(state)
 }
 
 async fn health() -> impl IntoResponse {
@@ -551,8 +579,8 @@ async fn trigger_amaraki_agent(
             .into_response();
     }
 
-    let client = AmarakiClient::from_env();
-    match client
+    match state
+        .amaraki
         .trigger_agent(agent_name, prompt, req.channel.as_deref())
         .await
     {
@@ -1335,32 +1363,503 @@ async fn post_agent_notify(
     .into_response()
 }
 
-/// GET /ws/moshi — proxy WebSocket vers Moshi (Issue #4)
-/// Le client Android se connecte ici ; on relaie vers Moshi ws://<MOSHI_WS_URL>/ws
+/// GET /ws/moshi — proxy WebSocket bidirectionnel vers Moshi
+/// Le client Android/PWA se connecte ici ; Iris relaie les frames vers `state.moshi_ws_url`.
 async fn ws_moshi_proxy_handler(
     ws: WebSocketUpgrade,
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
 ) -> impl IntoResponse {
-    // Délègue directement : retourne l'URL Moshi en header pour que le client
-    // Android se connecte directement (évite la dépendance tokio-tungstenite)
-    let moshi_url = std::env::var("IRIS_MOSHI_WS_URL")
-        .unwrap_or_else(|_| "ws://moshi.moshi.svc.cluster.local:8998/ws".to_string());
-    ws.on_upgrade(move |socket| handle_ws_moshi_info(socket, moshi_url))
+    let moshi_url = state.moshi_ws_url.clone();
+    ws.on_upgrade(move |socket| handle_ws_moshi_proxy(socket, moshi_url))
 }
 
-async fn handle_ws_moshi_info(mut socket: WebSocket, moshi_url: String) {
-    // Informe le client de l'URL Moshi puis ferme proprement
-    let _ = socket
-        .send(Message::Text(
-            serde_json::json!({
-                "type": "moshi_redirect",
-                "url": moshi_url,
-                "message": "Connect directly to Moshi WebSocket"
-            })
-            .to_string()
-            .into(),
-        ))
-        .await;
-    // La connexion se ferme naturellement en fin de scope
-    drop(socket);
+async fn handle_ws_moshi_proxy(mut client_socket: WebSocket, moshi_url: String) {
+    let upstream_connect = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(&moshi_url),
+    )
+    .await;
+
+    let (upstream_ws, _) = match upstream_connect {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            warn!(%moshi_url, error = %err, "Failed to connect to Moshi upstream WebSocket");
+            let _ = client_socket
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "error": "Moshi upstream unavailable"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+        Err(_) => {
+            warn!(%moshi_url, "Timed out connecting to Moshi upstream WebSocket");
+            let _ = client_socket
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "error",
+                        "error": "Moshi upstream connection timeout"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = client_socket.close().await;
+            return;
+        }
+    };
+
+    debug!(%moshi_url, "Connected to Moshi upstream WebSocket");
+
+    let (mut client_tx, mut client_rx) = client_socket.split();
+    let (mut upstream_tx, mut upstream_rx) = upstream_ws.split();
+
+    let client_to_upstream = async {
+        while let Some(Ok(msg)) = client_rx.next().await {
+            let mapped = match msg {
+                Message::Text(text) => Some(TungsteniteMessage::Text(text.to_string().into())),
+                Message::Binary(bin) => Some(TungsteniteMessage::Binary(bin)),
+                Message::Ping(ping) => Some(TungsteniteMessage::Ping(ping)),
+                Message::Pong(pong) => Some(TungsteniteMessage::Pong(pong)),
+                Message::Close(_) => {
+                    let _ = upstream_tx.send(TungsteniteMessage::Close(None)).await;
+                    break;
+                }
+            };
+            if let Some(m) = mapped {
+                if upstream_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        }
+    };
+
+    let upstream_to_client = async {
+        while let Some(Ok(msg)) = upstream_rx.next().await {
+            let mapped = match msg {
+                TungsteniteMessage::Text(text) => Some(Message::Text(text.to_string().into())),
+                TungsteniteMessage::Binary(bin) => Some(Message::Binary(bin)),
+                TungsteniteMessage::Ping(ping) => Some(Message::Ping(ping)),
+                TungsteniteMessage::Pong(pong) => Some(Message::Pong(pong)),
+                TungsteniteMessage::Close(_) => {
+                    let _ = client_tx.send(Message::Close(None)).await;
+                    break;
+                }
+                TungsteniteMessage::Frame(_) => None,
+            };
+            if let Some(m) = mapped {
+                if client_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = client_to_upstream => {},
+        _ = upstream_to_client => {},
+    }
+}
+
+// ─── AI-DLC HITL Approval Console ────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct HitlQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn get_hitl_decisions(
+    State(state): State<AppState>,
+    Query(query): Query<HitlQuery>,
+) -> impl IntoResponse {
+    let snap = if query.refresh {
+        match state.amaraki.fetch_pending_decisions().await {
+            Ok(upstream) if !upstream.is_empty() => {
+                state.controller.merge_hitl_decisions(upstream).await
+            }
+            _ => state.controller.snapshot().await,
+        }
+    } else {
+        state.controller.snapshot().await
+    };
+
+    let pending_count = snap
+        .hitl_decisions
+        .iter()
+        .filter(|d| d.status == HitlDecisionStatus::Pending)
+        .count();
+
+    Json(serde_json::json!({
+        "status": "ok",
+        "pending_count": pending_count,
+        "decisions": snap.hitl_decisions,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateHitlDecisionReq {
+    #[serde(default)]
+    id: String,
+    #[serde(default = "default_hitl_source")]
+    source: String,
+    title: String,
+    #[serde(default = "default_hitl_phase")]
+    phase: String,
+    #[serde(default)]
+    agent_name: String,
+    #[serde(default)]
+    proposed_plan: String,
+    #[serde(default)]
+    impact: String,
+    #[serde(default)]
+    diff_summary: String,
+    #[serde(default)]
+    target_repo: Option<String>,
+    #[serde(default)]
+    callback_url: Option<String>,
+}
+
+fn default_hitl_source() -> String {
+    "amaraki".to_string()
+}
+
+fn default_hitl_phase() -> String {
+    "Operations".to_string()
+}
+
+async fn create_hitl_decision(
+    State(state): State<AppState>,
+    Json(req): Json<CreateHitlDecisionReq>,
+) -> impl IntoResponse {
+    if req.title.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "title est requis" })),
+        )
+            .into_response();
+    }
+
+    let id = if req.id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        req.id.trim().to_string()
+    };
+
+    let decision = HitlDecision {
+        id: id.clone(),
+        source: req.source,
+        title: req.title,
+        phase: req.phase,
+        agent_name: req.agent_name,
+        proposed_plan: req.proposed_plan,
+        impact: req.impact,
+        diff_summary: req.diff_summary,
+        target_repo: req.target_repo,
+        status: HitlDecisionStatus::Pending,
+        decided_by: None,
+        decision_comment: None,
+        created_at: Utc::now().to_rfc3339(),
+        decided_at: None,
+        callback_url: req.callback_url,
+    };
+
+    let snap = state.controller.upsert_hitl_decision(decision).await;
+    let created = snap.hitl_decisions.into_iter().find(|d| d.id == id);
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "status": "pending",
+            "decision": created,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct HitlDecideReq {
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+async fn approve_hitl_decision(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    identity: Option<Extension<AuthIdentity>>,
+    req: Option<Json<HitlDecideReq>>,
+) -> impl IntoResponse {
+    handle_hitl_decision(state, id, true, identity, req.map(|Json(r)| r)).await
+}
+
+async fn reject_hitl_decision(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    identity: Option<Extension<AuthIdentity>>,
+    req: Option<Json<HitlDecideReq>>,
+) -> impl IntoResponse {
+    handle_hitl_decision(state, id, false, identity, req.map(|Json(r)| r)).await
+}
+
+async fn handle_hitl_decision(
+    state: AppState,
+    id: String,
+    approved: bool,
+    identity: Option<Extension<AuthIdentity>>,
+    req: Option<HitlDecideReq>,
+) -> axum::response::Response {
+    let decided_by = decided_by_from_ext(identity.as_ref());
+    let comment = req.and_then(|r| r.comment);
+
+    match state
+        .controller
+        .decide_hitl(&id, approved, &decided_by, comment)
+        .await
+    {
+        Ok(decision) => {
+            let amaraki = Arc::clone(&state.amaraki);
+            let decision_for_cb = decision.clone();
+            tokio::spawn(async move {
+                if let Err(err) = amaraki.submit_hitl_decision(&decision_for_cb).await {
+                    warn!(id = %decision_for_cb.id, error = %err, "HITL callback notification failed (local decision recorded)");
+                }
+            });
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "status": if approved { "approved" } else { "rejected" },
+                    "decision": decision,
+                })),
+            )
+                .into_response()
+        }
+        Err(iris_core::IrisError::HitlDecisionNotFound(msg)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Décision HITL introuvable: {msg}") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use iris_application::StateRepository;
+    use iris_core::{IrisPersistedState, Result as IrisResult};
+    use iris_infrastructure::JsonFileRepository;
+    use tower::ServiceExt;
+
+    struct InMemRepo;
+    #[async_trait::async_trait]
+    impl StateRepository for InMemRepo {
+        async fn load(&self) -> IrisResult<IrisPersistedState> {
+            Ok(JsonFileRepository::default_state())
+        }
+        async fn save(&self, _state: &IrisPersistedState) -> IrisResult<()> {
+            Ok(())
+        }
+    }
+
+    fn test_state(auth: AuthConfig, moshi_ws_url: String) -> AppState {
+        let controller =
+            IrisController::new(JsonFileRepository::default_state(), Arc::new(InMemRepo));
+        let mqtt = RumqttcAdapter::new(Arc::clone(&controller));
+        let renderer = Arc::new(DashboardRenderer::from_env());
+        let ender = Arc::new(EnderClient::from_env());
+        let slack = Arc::new(SlackClient::from_env());
+        let amaraki = Arc::new(AmarakiClient::from_env());
+        AppState {
+            controller,
+            mqtt,
+            renderer,
+            ender,
+            slack,
+            amaraki,
+            auth,
+            moshi_ws_url,
+        }
+    }
+
+    #[tokio::test]
+    async fn mutant_routes_require_authentication() {
+        let app = api_router(test_state(
+            AuthConfig::for_tests(Some("secret-token"), Some("1234"), false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+        ));
+
+        for (path, body) in [
+            ("/api/cluster/remediate", "{}"),
+            ("/api/agents/trigger", r#"{"agentName":"a","prompt":"b"}"#),
+            ("/api/printer3d/wake-and-print", "{}"),
+            ("/api/voice/intent", r#"{"transcript":"hello"}"#),
+            ("/api/hitl/decisions", r#"{"title":"Gate 1"}"#),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "route {path} must reject unauthenticated"
+            );
+        }
+
+        // Public health check remains accessible
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn kiosk_pin_login_sets_cookie_and_allows_hitl_approval() {
+        let app = api_router(test_state(
+            AuthConfig::for_tests(Some("secret-token"), Some("9876"), false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+        ));
+
+        // Login with kiosk PIN
+        let login_req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"pin":"9876"}"#))
+            .unwrap();
+        let login_resp = app.clone().oneshot(login_req).await.unwrap();
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let set_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("iris_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Create HITL decision using session cookie
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/hitl/decisions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, &cookie_pair)
+            .body(Body::from(
+                r#"{"id":"gate-test-1","title":"Deploy v2","phase":"Operations","agentName":"amaraki","proposedPlan":"Upgrade","impact":"Zero downtime","diffSummary":"v1->v2"}"#,
+            ))
+            .unwrap();
+        let create_resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        // Approve using Bearer token
+        let approve_req = Request::builder()
+            .method("POST")
+            .uri("/api/hitl/decisions/gate-test-1/approve")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer secret-token")
+            .body(Body::from(r#"{"comment":"Validé depuis Iris"}"#))
+            .unwrap();
+        let approve_resp = app.clone().oneshot(approve_req).await.unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+
+        // Verify GET /api/hitl/decisions shows 0 pending and 1 approved
+        let list_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hitl/decisions")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(json["pending_count"], 0);
+        assert_eq!(json["decisions"][0]["status"], "approved");
+    }
+
+    #[tokio::test]
+    async fn ws_moshi_proxy_relays_text_and_binary_bidirectionally() {
+        // Spawn mock Moshi WebSocket server
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = mock_listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    match msg {
+                        TungsteniteMessage::Text(t) => {
+                            let reply = format!("moshi-echo:{t}");
+                            let _ = ws.send(TungsteniteMessage::Text(reply.into())).await;
+                        }
+                        TungsteniteMessage::Binary(b) => {
+                            let _ = ws.send(TungsteniteMessage::Binary(b)).await;
+                        }
+                        TungsteniteMessage::Close(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let app = api_router(test_state(
+            AuthConfig::for_tests(Some("ws-secret"), None, false),
+            format!("ws://{mock_addr}/ws"),
+        ));
+
+        let iris_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let iris_addr = iris_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(iris_listener, app).await.unwrap();
+        });
+
+        let (mut client_ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{iris_addr}/ws/moshi?token=ws-secret"))
+                .await
+                .unwrap();
+
+        client_ws
+            .send(TungsteniteMessage::Text("bonjour moshi".into()))
+            .await
+            .unwrap();
+        let text_reply = client_ws.next().await.unwrap().unwrap();
+        assert_eq!(
+            text_reply,
+            TungsteniteMessage::Text("moshi-echo:bonjour moshi".into())
+        );
+
+        let pcm_sample = vec![1u8, 2, 3, 4];
+        client_ws
+            .send(TungsteniteMessage::Binary(pcm_sample.clone().into()))
+            .await
+            .unwrap();
+        let bin_reply = client_ws.next().await.unwrap().unwrap();
+        assert_eq!(bin_reply, TungsteniteMessage::Binary(pcm_sample.into()));
+    }
 }
