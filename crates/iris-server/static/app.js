@@ -3208,11 +3208,53 @@ function showVoiceToast(userText, agentReply, actionTag) {
   }, 6000);
 }
 
-async function executeVoiceCommand(text) {
-  showVoiceToast(`👤 "${text}"`, "Traitement en cours...", "Meishi jo3");
+async function executeVoiceCommand(text, confirmed = false, confirmationId = null) {
+  showVoiceToast(
+    `👤 "${text}"`,
+    confirmed ? "Délégation à Amaraki/Mnemosyne..." : "Vérification de l'intention...",
+    "Meishi jo3"
+  );
 
   try {
-    const res = await api("/api/voice/intent", "POST", { text });
+    const payload = { text, confirmed };
+    if (confirmationId) payload.confirmationId = confirmationId;
+    const res = await api("/api/voice/intent", "POST", payload);
+    if (res && res.requiresConfirmation) {
+      const toast = document.getElementById("voice-feedback-toast");
+      const agentEl = document.getElementById("voice-agent-reply");
+      showVoiceToast(
+        `👤 "${text}"`,
+        `⚠️ ${res.spokenReply}`,
+        "HITL Confirmation"
+      );
+      if (toast && agentEl) {
+        if (toastTimeout) clearTimeout(toastTimeout);
+        const existingBar = toast.querySelector(".voice-confirm-bar");
+        if (existingBar) existingBar.remove();
+        const bar = document.createElement("div");
+        bar.className = "voice-confirm-bar";
+        bar.style.cssText = "display:flex;gap:8px;margin-top:8px;";
+        const btnConfirm = document.createElement("button");
+        btnConfirm.textContent = "✅ Confirmer";
+        btnConfirm.className = "btn-primary";
+        btnConfirm.onclick = () => {
+          bar.remove();
+          executeVoiceCommand(text, true, res.confirmationId || null);
+        };
+        const btnCancel = document.createElement("button");
+        btnCancel.textContent = "❌ Annuler";
+        btnCancel.className = "btn-secondary";
+        btnCancel.onclick = () => {
+          bar.remove();
+          toast.classList.remove("visible");
+        };
+        bar.appendChild(btnConfirm);
+        bar.appendChild(btnCancel);
+        agentEl.insertAdjacentElement("afterend", bar);
+      }
+      return;
+    }
+
     if (res && res.spokenReply) {
       showVoiceToast(`👤 "${text}"`, `🤖 ${res.spokenReply}`, res.intentType || "Meishi jo3");
 

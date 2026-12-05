@@ -941,7 +941,35 @@ pub struct VoiceIntentResult {
     pub target_screen_id: Option<String>,
     #[serde(default)]
     pub action_executed: Option<String>,
+    #[serde(default)]
+    pub requires_confirmation: bool,
+    #[serde(default)]
+    pub confirmation_id: Option<String>,
+    #[serde(default)]
+    pub traceparent: Option<String>,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub agent_selected: Option<String>,
     pub timestamp_epoch_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub traceparent: String,
+    pub trace_id: String,
+    pub actor: String,
+    pub source: String,
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    pub input_summary: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

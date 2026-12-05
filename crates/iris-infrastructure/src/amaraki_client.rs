@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use iris_core::{AgentUpgradeReport, HitlDecision, HitlDecisionStatus, IrisError, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 const DEFAULT_AMARAKI_URL: &str = "http://amaraki.amaraki.svc.cluster.local";
@@ -42,6 +42,28 @@ struct RawAmarakiExecution {
     summary_note: Option<String>,
     #[serde(default)]
     report_output: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmarakiTriggerV1Request {
+    pub instruction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AmarakiTriggerV1Response {
+    pub job_id: String,
+    #[serde(default)]
+    pub estimated_duration: u64,
+    #[serde(default)]
+    pub agent_selected: String,
 }
 
 #[derive(Deserialize)]
@@ -93,10 +115,35 @@ impl AmarakiClient {
         }
     }
 
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            mnemosyne_url: None,
+            user: None,
+            password: None,
+            http,
+        }
+    }
+
     fn apply_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match (&self.user, &self.password) {
             (Some(user), Some(password)) => req.basic_auth(user, Some(password)),
             _ => req,
+        }
+    }
+
+    fn apply_trace(
+        req: reqwest::RequestBuilder,
+        traceparent: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        match traceparent.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tp) => req.header("traceparent", tp),
+            None => req,
         }
     }
 
@@ -137,11 +184,50 @@ impl AmarakiClient {
         parse_amaraki_reports_json(&body)
     }
 
+    pub async fn trigger_v1(
+        &self,
+        req: &AmarakiTriggerV1Request,
+        traceparent: Option<&str>,
+    ) -> Result<AmarakiTriggerV1Response> {
+        let url = format!("{}/api/v1/trigger", self.base_url);
+        let builder = Self::apply_trace(self.apply_auth(self.http.post(&url)), traceparent);
+
+        let resp = builder.json(req).send().await.map_err(|e| {
+            IrisError::Persistence(format!("Amaraki POST /api/v1/trigger failed: {e}"))
+        })?;
+
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            IrisError::Persistence(format!("Amaraki /api/v1/trigger body error: {e}"))
+        })?;
+
+        if !status.is_success() {
+            return Err(IrisError::Persistence(format!(
+                "Amaraki /api/v1/trigger HTTP {status}: {body}"
+            )));
+        }
+
+        serde_json::from_str::<AmarakiTriggerV1Response>(&body).map_err(|e| {
+            IrisError::Persistence(format!("Invalid Amaraki /api/v1/trigger JSON: {e}"))
+        })
+    }
+
     pub async fn trigger_agent(
         &self,
         agent_name: &str,
         prompt: &str,
         channel: Option<&str>,
+    ) -> Result<String> {
+        self.trigger_agent_with_trace(agent_name, prompt, channel, None)
+            .await
+    }
+
+    pub async fn trigger_agent_with_trace(
+        &self,
+        agent_name: &str,
+        prompt: &str,
+        channel: Option<&str>,
+        traceparent: Option<&str>,
     ) -> Result<String> {
         let url = format!("{}/api/agents/test-trigger", self.base_url);
         let payload = serde_json::json!({
@@ -150,8 +236,7 @@ impl AmarakiClient {
             "channel": channel.unwrap_or("#ai"),
         });
 
-        let resp = self
-            .apply_auth(self.http.post(&url))
+        let resp = Self::apply_trace(self.apply_auth(self.http.post(&url)), traceparent)
             .json(&payload)
             .send()
             .await
@@ -204,6 +289,14 @@ impl AmarakiClient {
     }
 
     pub async fn submit_hitl_decision(&self, decision: &HitlDecision) -> Result<()> {
+        self.submit_hitl_decision_with_trace(decision, None).await
+    }
+
+    pub async fn submit_hitl_decision_with_trace(
+        &self,
+        decision: &HitlDecision,
+        traceparent: Option<&str>,
+    ) -> Result<()> {
         let url = decision
             .callback_url
             .clone()
@@ -217,8 +310,7 @@ impl AmarakiClient {
             "decided_at": decision.decided_at,
         });
 
-        let resp = self
-            .apply_auth(self.http.post(&url))
+        let resp = Self::apply_trace(self.apply_auth(self.http.post(&url)), traceparent)
             .json(&payload)
             .send()
             .await
