@@ -16,6 +16,7 @@ pub enum ScreenType {
     OrgHome,
     OrgNews,
     OrgAgents,
+    OrgCockpit,
     #[serde(rename = "ORG_3D_PRINT", alias = "ORG3_D_PRINT")]
     Org3DPrint,
 }
@@ -39,6 +40,7 @@ impl ScreenType {
             Self::OrgHome => "Maison & Énergie",
             Self::OrgNews => "Actualités Kusanagi",
             Self::OrgAgents => "Rapports Agents & Upgrades",
+            Self::OrgCockpit => "Cockpit PRs & Agents (Suiveur)",
             Self::Org3DPrint => "Impression 3D & Ender",
         }
     }

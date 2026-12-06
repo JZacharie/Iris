@@ -58,6 +58,9 @@ async fn main() -> anyhow::Result<()> {
     let ender = Arc::new(iris_infrastructure::EnderClient::from_env());
     let slack = Arc::new(iris_infrastructure::SlackClient::from_env());
     let amaraki = Arc::new(iris_infrastructure::AmarakiClient::from_env());
+    let cockpit = Arc::new(iris_infrastructure::JiraPrValidatorClient::with_base_url(
+        &cfg.jira_pr_validator_url,
+    ));
     let otlp = Arc::new(iris_infrastructure::OtlpExporter::from_env());
     let audit = Arc::new(iris_infrastructure::AuditLogger::from_env_or_state_dir(
         &cfg.state_file,
@@ -75,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         ender,
         slack,
         amaraki,
+        cockpit,
         otlp,
         audit,
         auth,

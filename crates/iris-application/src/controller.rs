@@ -212,6 +212,7 @@ fn compute_barthes_state(
                 | ScreenType::OrgHome
                 | ScreenType::OrgNews
                 | ScreenType::OrgAgents
+                | ScreenType::OrgCockpit
                 | ScreenType::Org3DPrint
         )
     }) {

@@ -532,6 +532,46 @@
       border: 1px solid var(--border); border-radius: 16px; padding: 16px;
       display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
     }
+    .cockpit-follower-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.45); color: var(--primary);
+    }
+    .cockpit-ext-link {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 5px 11px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      color: var(--muted); border: 1px solid var(--border); background: var(--surface2);
+      text-decoration: none; transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .cockpit-ext-link:hover { border-color: var(--primary); color: var(--primary); }
+    .cockpit-agent-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px;
+    }
+    .cockpit-agent-card {
+      background: linear-gradient(150deg, rgba(17,24,39,0.96), rgba(30,41,59,0.68));
+      border: 1px solid var(--border); border-radius: 14px; padding: 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .cockpit-agent-avatar {
+      width: 36px; height: 36px; min-width: 36px; border-radius: 10px;
+      object-fit: cover; border: 1px solid rgba(56,189,248,0.4); background: #0f172a;
+    }
+    .cockpit-list-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 12px; border-radius: 10px; background: rgba(9,13,22,0.65);
+      border: 1px solid var(--border);
+    }
+    .cockpit-list-row + .cockpit-list-row { margin-top: 8px; }
+    .cockpit-pill {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+      white-space: nowrap;
+    }
+    .cockpit-pill.ok { background: rgba(34,197,94,0.16); border-color: rgba(34,197,94,0.45); color: #86efac; }
+    .cockpit-pill.warn { background: rgba(245,158,11,0.16); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+    .cockpit-pill.crit { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+    .cockpit-pill.info { background: rgba(56,189,248,0.16); border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
     @media (max-width: 768px) {
       .sidebar { width: 56px; min-width: 56px; }
       .sidebar .brand-text,
@@ -596,6 +636,7 @@
           <button class="theme-pill-btn" id="theme-btn-domo" data-screen="org-home">🏠 Domotique</button>
           <button class="theme-pill-btn" id="theme-btn-cluster" data-screen="org-life-infra">☸️ Cluster jo3</button>
           <button class="theme-pill-btn" id="theme-btn-agents" data-screen="org-agents">🤖 Agents <span id="hitl-nav-badge" style="display:none;background:#f59e0b;color:#0f172a;border-radius:999px;padding:1px 6px;font-size:11px;font-weight:800;margin-left:4px;">0</span></button>
+          <button class="theme-pill-btn" id="theme-btn-cockpit" data-screen="org-cockpit">🛰️ Cockpit</button>
           <button class="theme-pill-btn" id="theme-btn-hub" data-screen="org-overview">📊 Hub</button>
         </div>
         <div class="row" style="gap:10px;">

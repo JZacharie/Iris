@@ -324,6 +324,140 @@ impl AmarakiClient {
         }
         Ok(())
     }
+
+    /// Fetches currently running Amaraki jobs (`GET /api/jobs/running`).
+    pub async fn fetch_running_jobs(&self) -> Result<Vec<AmarakiRunningJob>> {
+        let url = format!("{}/api/jobs/running", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| IrisError::Persistence(format!("Amaraki {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(IrisError::Persistence(format!(
+                "Amaraki {url} returned {}",
+                resp.status()
+            )));
+        }
+
+        let envelope: RawRunningJobsEnvelope = resp
+            .json()
+            .await
+            .map_err(|e| IrisError::Persistence(format!("Amaraki {url} invalid JSON: {e}")))?;
+        Ok(envelope.jobs)
+    }
+
+    /// Fetches an agent avatar image (`GET /agents/avatars/{name}`) from Amaraki.
+    pub async fn fetch_avatar(&self, agent_name: &str) -> Result<(String, Vec<u8>)> {
+        let safe_name: String = agent_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .collect();
+        let target = if safe_name.is_empty() {
+            "default"
+        } else {
+            &safe_name
+        };
+        let url = format!("{}/agents/avatars/{target}", self.base_url);
+        let resp = self
+            .apply_auth(self.http.get(&url))
+            .send()
+            .await
+            .map_err(|e| IrisError::Persistence(format!("Amaraki avatar {url} failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            return Err(IrisError::Persistence(format!(
+                "Amaraki avatar {url} returned {}",
+                resp.status()
+            )));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .filter(|ct| ct.starts_with("image/"))
+            .unwrap_or("image/png")
+            .to_string();
+
+        let bytes = resp.bytes().await.map_err(|e| {
+            IrisError::Persistence(format!("Amaraki avatar {url} read failed: {e}"))
+        })?;
+        if bytes.is_empty() {
+            return Err(IrisError::Persistence(format!(
+                "Amaraki avatar {url} returned empty body"
+            )));
+        }
+        Ok((content_type, bytes.to_vec()))
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AmarakiJobIssue {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub repo: String,
+    #[serde(default)]
+    pub number: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub url: String,
+    #[serde(default)]
+    pub planned_tokens: Option<u64>,
+    #[serde(default)]
+    pub planned_tokens_label: Option<String>,
+    #[serde(default)]
+    pub planned_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AmarakiTokenUsage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub available: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub total_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub input_tokens: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AmarakiRunningJob {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub job_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub agent_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub channel: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub started_at: String,
+    #[serde(default)]
+    pub pod_name: Option<String>,
+    #[serde(default)]
+    pub issue: Option<AmarakiJobIssue>,
+    #[serde(default)]
+    pub token_usage: Option<AmarakiTokenUsage>,
+}
+
+#[derive(Deserialize)]
+struct RawRunningJobsEnvelope {
+    #[serde(default)]
+    jobs: Vec<AmarakiRunningJob>,
 }
 
 #[derive(Deserialize)]
