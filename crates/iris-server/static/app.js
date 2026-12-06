@@ -196,6 +196,7 @@ const SCREEN_ICONS = {
   ORG_HOME: "⚡",
   ORG_LIFE_INFRA: "☸️",
   ORG_AGENTS: "🤖",
+  ORG_COCKPIT: "🛰️",
   ORG_3D_PRINT: "🖨️",
   ORG_NEWS: "📰",
   ORG_AGENDA: "📅",
@@ -257,7 +258,7 @@ function renderHud(snap) {
     configMenuBtn.classList.toggle("active", activeViewMode === "CONFIG");
   }
 
-  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
+  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_COCKPIT", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
   const groups = [
     { title: "Quotidien & Maison", items: enabledScreens.filter((s) => orgTypes.has(s.type)) },
     { title: "Observabilité & Poste", items: enabledScreens.filter((s) => !orgTypes.has(s.type)) }
@@ -628,11 +629,15 @@ function renderStage(snap) {
   }
 
   stopDashboardAutoRefresh();
+  if (screen.type !== "ORG_COCKPIT") {
+    stopCockpitAutoRefresh();
+  }
   lastRenderedKey = null;
   if (screen.type === "ORG_OVERVIEW") renderOrgOverview(stage, snap);
   else if (screen.type === "ORG_HOME") renderOrgHome(stage, snap);
   else if (screen.type === "ORG_LIFE_INFRA") renderLifeInfra(stage, snap);
   else if (screen.type === "ORG_AGENTS") renderOrgAgents(stage, snap);
+  else if (screen.type === "ORG_COCKPIT") renderOrgCockpit(stage, snap);
   else if (screen.type === "ORG_3D_PRINT" || screen.type === "ORG3_D_PRINT") renderOrg3DPrint(stage, snap);
   else if (screen.type === "ORG_NEWS") renderOrgNews(stage, snap);
   else if (screen.type === "ORG_STREAM_DECK") renderStreamDeck(stage, snap);
@@ -985,6 +990,308 @@ function renderOrgAgents(stage, snap) {
       renderOrgAgents(stage, currentSnapshot || snap);
     };
   });
+}
+
+let cockpitOverviewState = null;
+let cockpitOverviewLoading = false;
+let cockpitOverviewLastFetchedMs = 0;
+let cockpitRefreshTimer = null;
+let cockpitTickTimer = null;
+
+function stopCockpitAutoRefresh() {
+  if (cockpitRefreshTimer) {
+    clearInterval(cockpitRefreshTimer);
+    cockpitRefreshTimer = null;
+  }
+  if (cockpitTickTimer) {
+    clearInterval(cockpitTickTimer);
+    cockpitTickTimer = null;
+  }
+}
+
+function startCockpitAutoRefresh(stage) {
+  stopCockpitAutoRefresh();
+  cockpitRefreshTimer = setInterval(() => {
+    const activeType = currentSnapshot?.displayedScreen?.type;
+    if (activeViewMode === "SCREEN" && activeType === "ORG_COCKPIT") {
+      fetchCockpitOverview(stage, { force: true });
+    } else {
+      stopCockpitAutoRefresh();
+    }
+  }, 15000);
+  cockpitTickTimer = setInterval(() => {
+    document.querySelectorAll(".cockpit-agent-elapsed[data-started-at]").forEach((el) => {
+      const startedAt = el.getAttribute("data-started-at");
+      const fallback = Number(el.getAttribute("data-fallback-secs") || 0);
+      const parsed = startedAt ? Date.parse(startedAt) : NaN;
+      const secs = Number.isFinite(parsed)
+        ? Math.max(0, Math.floor((Date.now() - parsed) / 1000))
+        : fallback;
+      el.textContent = formatCockpitDuration(secs);
+    });
+  }, 1000);
+}
+
+function formatCockpitDuration(secs) {
+  const s = Math.max(0, Math.floor(Number(secs) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(rem).padStart(2, "0")}s`;
+  return `${rem}s`;
+}
+
+function formatCockpitTokens(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(v);
+}
+
+function safeCockpitUrl(url) {
+  const s = String(url || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
+async function fetchCockpitOverview(stage, { force = false } = {}) {
+  if (cockpitOverviewLoading) return;
+  if (!force && cockpitOverviewState && Date.now() - cockpitOverviewLastFetchedMs < 10000) {
+    return;
+  }
+  cockpitOverviewLoading = true;
+  try {
+    const res = await fetch("/api/cockpit/overview");
+    if (res.ok) {
+      cockpitOverviewState = await res.json();
+      cockpitOverviewLastFetchedMs = Date.now();
+    }
+  } catch (err) {
+    console.warn("Cockpit overview fetch failed:", err);
+  } finally {
+    cockpitOverviewLoading = false;
+    const activeType = currentSnapshot?.displayedScreen?.type;
+    if (activeViewMode === "SCREEN" && activeType === "ORG_COCKPIT") {
+      renderOrgCockpit(stage, currentSnapshot, { skipFetch: true });
+    }
+  }
+}
+
+function renderOrgCockpit(stage, snap, opts = {}) {
+  startCockpitAutoRefresh(stage);
+  if (!opts.skipFetch && (!cockpitOverviewState || Date.now() - cockpitOverviewLastFetchedMs >= 15000)) {
+    fetchCockpitOverview(stage);
+  }
+
+  const data = cockpitOverviewState;
+  const prs = data?.prs || { available: false, total: 0, human: 0, bot: 0, draft: 0, items: [] };
+  const agents = data?.agents || { available: false, runningCount: 0, items: [] };
+  const pipelines = data?.pipelines || { available: false, activeCount: 0, runningCount: 0, queuedCount: 0, failedRecentCount: 0, runs: [] };
+  const recentEvents = data?.recentEvents || [];
+  const cockpitUrl = safeCockpitUrl(data?.cockpitUrl) || "https://jira-prs.p.zacharie.org/";
+
+  const warnings = [];
+  if (data && !prs.available) warnings.push(`PRs GitHub indisponibles (${prs.error || "jira-pr-validator hors ligne"})`);
+  if (data && !agents.available) warnings.push(`Agents Amaraki indisponibles (${agents.error || "Amaraki hors ligne"})`);
+  if (data && !pipelines.available) warnings.push(`Pipelines CI indisponibles (${pipelines.error || "jira-pr-validator hors ligne"})`);
+
+  stage.innerHTML = `
+    <div class="org-view">
+      <div class="row" style="justify-content:space-between;margin-bottom:16px;">
+        <div>
+          <div class="row" style="gap:10px;align-items:center;">
+            <h2>🛰️ Cockpit PRs & Agents</h2>
+            <span class="cockpit-follower-badge">👁️ Mode Suiveur (lecture seule)</span>
+          </div>
+          <div style="color:var(--muted);font-size:13px;margin-top:4px;">
+            Vue synthétique en temps réel des PRs ouvertes, agents Amaraki actifs, pipelines CI et événements récents${data?.fetchedAt ? ` • Maj ${escapeHtml(formatShortNewsDate(data.fetchedAt) || "")}` : ""}
+          </div>
+        </div>
+        <div class="row" style="gap:8px;">
+          <a class="cockpit-ext-link" href="${escapeHtml(cockpitUrl)}" target="_blank" rel="noopener noreferrer">Ouvrir le cockpit complet ↗</a>
+          <button class="btn" id="btn-cockpit-refresh">↻ Actualiser</button>
+        </div>
+      </div>
+
+      ${warnings.length ? `
+        <div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn);padding:10px 14px;background:rgba(245,158,11,0.10);">
+          <div style="font-size:13px;color:#fcd34d;">⚠️ Dégradation partielle : ${escapeHtml(warnings.join(" • "))}</div>
+        </div>
+      ` : ""}
+
+      <div class="kpi-grid-4">
+        <div class="kpi-card">
+          <div class="kpi-label"><span>PRs Ouvertes</span><span>🔀</span></div>
+          <div class="kpi-value">${prs.available ? prs.total : "—"}</div>
+          <div class="kpi-sub">👤 ${prs.human || 0} humaines • 🤖 ${prs.bot || 0} bots • 📝 ${prs.draft || 0} drafts</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Agents Amaraki actifs</span><span>🤖</span></div>
+          <div class="kpi-value">${agents.available ? agents.runningCount : "—"}</div>
+          <div class="kpi-sub">${agents.runningCount > 0 ? "⏳ Exécutions en cours" : "Aucun agent actif"}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Pipelines CI</span><span>⚙️</span></div>
+          <div class="kpi-value">${pipelines.available ? pipelines.activeCount : "—"}</div>
+          <div class="kpi-sub">🔄 ${pipelines.runningCount || 0} en cours • 🕒 ${pipelines.queuedCount || 0} en file • ❌ ${pipelines.failedRecentCount || 0} échecs</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Événements Récents</span><span>📡</span></div>
+          <div class="kpi-value">${recentEvents.length}</div>
+          <div class="kpi-sub">${recentEvents[0] ? `${escapeHtml(recentEvents[0].icon)} ${escapeHtml(recentEvents[0].title)}` : "En attente de données"}</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+          <h3>🤖 Agents Amaraki en cours (${agents.items.length})</h3>
+          <span style="font-size:12px;color:var(--muted);">Consultation seule</span>
+        </div>
+        ${!data ? `<div style="color:var(--muted);font-size:13px;">Chargement du cockpit…</div>` :
+          !agents.items.length ? `<div style="color:var(--muted);font-size:13px;">Aucun agent Amaraki en cours d'exécution.</div>` : `
+          <div class="cockpit-agent-grid">
+            ${agents.items.map((a) => {
+              const issueHref = safeCockpitUrl(a.issue?.url);
+              const issueLabel = a.issue ? `${a.issue.repo || ""}${a.issue.number ? `#${a.issue.number}` : ""}` : "";
+              const tu = a.tokens;
+              const tokenText = tu && tu.available
+                ? `${formatCockpitTokens(tu.totalTokens)}${a.issue?.plannedTokensLabel ? ` / ${a.issue.plannedTokensLabel}` : ""} tokens`
+                : (a.issue?.plannedTokensLabel ? `Prévu : ${a.issue.plannedTokensLabel}` : "Tokens N/A");
+              return `
+                <div class="cockpit-agent-card">
+                  <div class="row" style="justify-content:space-between;align-items:flex-start;">
+                    <div class="row" style="gap:10px;align-items:center;">
+                      <img class="cockpit-agent-avatar" src="${escapeHtml(a.avatarUrl || `/api/cockpit/agents/avatars/${encodeURIComponent(a.agentName || "default")}`)}" alt="${escapeHtml(a.agentName)}" loading="lazy" onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='inline-flex';" /><span style="display:none;width:36px;height:36px;border-radius:10px;align-items:center;justify-content:center;background:#1e293b;border:1px solid var(--border);font-size:18px;">🤖</span>
+                      <div>
+                        <div style="font-weight:700;font-size:14px;">${escapeHtml(a.agentName)}</div>
+                        <div style="font-size:11px;color:var(--muted);">${escapeHtml(a.model || "modèle standard")}</div>
+                      </div>
+                    </div>
+                    <span class="cockpit-pill info">⏳ ${escapeHtml(a.status || "running")}</span>
+                  </div>
+                  ${issueLabel ? `
+                    <div style="font-size:12px;color:var(--text);">
+                      ${issueHref
+                        ? `<a href="${escapeHtml(issueHref)}" target="_blank" rel="noopener noreferrer" style="color:var(--primary);text-decoration:none;font-weight:600;">${escapeHtml(issueLabel)}</a>`
+                        : `<strong>${escapeHtml(issueLabel)}</strong>`}
+                      ${a.issue?.title ? ` — <span style="color:var(--muted);">${escapeHtml(a.issue.title)}</span>` : ""}
+                    </div>
+                  ` : ""}
+                  <div class="row" style="justify-content:space-between;font-size:12px;color:var(--muted);">
+                    <span>⏱️ <span class="cockpit-agent-elapsed" data-started-at="${escapeHtml(a.startedAt || "")}" data-fallback-secs="${Number(a.elapsedSecs || 0)}">${escapeHtml(formatCockpitDuration(a.elapsedSecs))}</span></span>
+                    <span>🪙 ${escapeHtml(tokenText)}</span>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
+      </div>
+
+      <div class="grid-2" style="margin-top:16px;height:auto;">
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+            <h3>🔀 PRs Ouvertes (${prs.total})</h3>
+            <span style="font-size:12px;color:var(--muted);">Top ${prs.items.length}</span>
+          </div>
+          ${!prs.items.length ? `<div style="color:var(--muted);font-size:13px;">${prs.available ? "Aucune PR ouverte." : "PRs indisponibles."}</div>` :
+            prs.items.map((pr) => {
+              const prHref = safeCockpitUrl(pr.url);
+              return `
+                <div class="cockpit-list-row">
+                  <div style="min-width:0;flex:1;">
+                    <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                      ${prHref
+                        ? `<a href="${escapeHtml(prHref)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);text-decoration:none;">${escapeHtml(pr.repo)}#${pr.number} — ${escapeHtml(pr.title)}</a>`
+                        : `${escapeHtml(pr.repo)}#${pr.number} — ${escapeHtml(pr.title)}`}
+                    </div>
+                    <div style="font-size:11px;color:var(--muted);margin-top:2px;">
+                      ${pr.isBot ? "🤖" : "👤"} ${escapeHtml(pr.author)} • ${escapeHtml(formatShortNewsDate(pr.updatedAt) || "")}
+                    </div>
+                  </div>
+                  <div class="row" style="gap:6px;flex-shrink:0;">
+                    ${pr.isDraft ? `<span class="cockpit-pill warn">Draft</span>` : `<span class="cockpit-pill ok">Ready</span>`}
+                  </div>
+                </div>
+              `;
+            }).join("")
+          }
+        </div>
+
+        <div class="col">
+          <div class="card">
+            <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+              <h3>⚙️ Pipelines CI récents</h3>
+              <span style="font-size:12px;color:var(--muted);">${pipelines.reposChecked || 0} dépôts</span>
+            </div>
+            ${!pipelines.runs.length ? `<div style="color:var(--muted);font-size:13px;">${pipelines.available ? "Aucun run récent." : "Pipelines indisponibles."}</div>` :
+              pipelines.runs.slice(0, 6).map((run) => {
+                const runHref = safeCockpitUrl(run.htmlUrl);
+                let pillCls = "info";
+                let icon = "🔄";
+                let label = run.status;
+                if (run.status === "completed") {
+                  if (run.conclusion === "success") { pillCls = "ok"; icon = "✅"; label = "success"; }
+                  else if (run.conclusion === "failure") { pillCls = "crit"; icon = "❌"; label = "failure"; }
+                  else { pillCls = "warn"; icon = "⚪"; label = run.conclusion || "completed"; }
+                } else if (run.status === "queued" || run.status === "waiting") {
+                  pillCls = "warn"; icon = "🕒";
+                }
+                return `
+                  <div class="cockpit-list-row">
+                    <div style="min-width:0;flex:1;">
+                      <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                        ${runHref
+                          ? `<a href="${escapeHtml(runHref)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);text-decoration:none;">${escapeHtml(run.repo)} • ${escapeHtml(run.workflowName)}</a>`
+                          : `${escapeHtml(run.repo)} • ${escapeHtml(run.workflowName)}`}
+                      </div>
+                      <div style="font-size:11px;color:var(--muted);margin-top:2px;">
+                        ${escapeHtml(run.headBranch || "main")} • ${escapeHtml(run.displayTitle || "")}
+                      </div>
+                    </div>
+                    <span class="cockpit-pill ${pillCls}">${icon} ${escapeHtml(label)}</span>
+                  </div>
+                `;
+              }).join("")
+            }
+          </div>
+
+          <div class="card">
+            <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+              <h3>📡 Événements récents</h3>
+              <span style="font-size:12px;color:var(--muted);">Flux consolidé</span>
+            </div>
+            ${!recentEvents.length ? `<div style="color:var(--muted);font-size:13px;">Aucun événement récent.</div>` :
+              recentEvents.slice(0, 6).map((ev) => {
+                const evHref = safeCockpitUrl(ev.url);
+                return `
+                  <div class="cockpit-list-row">
+                    <div style="min-width:0;flex:1;">
+                      <div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                        ${escapeHtml(ev.icon || "📌")} ${evHref
+                          ? `<a href="${escapeHtml(evHref)}" target="_blank" rel="noopener noreferrer" style="color:var(--text);text-decoration:none;">${escapeHtml(ev.title)}</a>`
+                          : escapeHtml(ev.title)}
+                      </div>
+                      <div style="font-size:11px;color:var(--muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                        ${escapeHtml(ev.subtitle || "")}
+                      </div>
+                    </div>
+                    <span style="font-size:11px;color:var(--muted);white-space:nowrap;">${escapeHtml(formatShortNewsDate(ev.timestamp) || "")}</span>
+                  </div>
+                `;
+              }).join("")
+            }
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const btnRefresh = document.getElementById("btn-cockpit-refresh");
+  if (btnRefresh) {
+    btnRefresh.onclick = () => fetchCockpitOverview(stage, { force: true });
+  }
 }
 
 let printer3dPollTimer = null;
@@ -2926,6 +3233,7 @@ function renderConfigPage(stage, snap) {
                 <option value="ORG_LIFE_INFRA">Vie Quotidienne & Infra</option>
                 <option value="ORG_NEWS">Actualités Kusanagi</option>
                 <option value="ORG_AGENTS">Rapports Agents & Upgrades</option>
+                <option value="ORG_COCKPIT">Cockpit PRs & Agents (Suiveur)</option>
                 <option value="ORG_3D_PRINT">Impression 3D & Ender</option>
                 <option value="ORG_STREAM_DECK">Stream Deck & PC</option>
                 <option value="ORG_AGENDA">Org — Planning & Mails</option>

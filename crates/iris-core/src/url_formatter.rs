@@ -37,6 +37,7 @@ impl DashboardUrlFormatter {
             | ScreenType::OrgHome
             | ScreenType::OrgNews
             | ScreenType::OrgAgents
+            | ScreenType::OrgCockpit
             | ScreenType::Org3DPrint => String::new(),
         }
     }

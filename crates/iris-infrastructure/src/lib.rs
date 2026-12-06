@@ -1,5 +1,6 @@
 pub mod alexa_client;
 pub mod amaraki_client;
+pub mod cockpit_client;
 pub mod dashboard_renderer;
 pub mod ecoledirecte_client;
 pub mod ender_client;
@@ -17,6 +18,9 @@ pub mod weather_client;
 
 pub use alexa_client::AlexaMcpClient;
 pub use amaraki_client::{AmarakiClient, AmarakiTriggerV1Request, AmarakiTriggerV1Response};
+pub use cockpit_client::{
+    CockpitOverview, JiraPrValidatorClient, DEFAULT_JIRA_PR_VALIDATOR_URL, PUBLIC_COCKPIT_URL,
+};
 pub use dashboard_renderer::{DashboardRenderer, DashboardRendererConfig, RenderCacheEntry};
 pub use ecoledirecte_client::EcoleDirecteClient;
 pub use ender_client::{parse_ender_status, EnderClient};

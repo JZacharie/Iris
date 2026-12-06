@@ -16,8 +16,9 @@ use iris_core::{
     OrgEvent, OrgMail, PcTelemetry, ScreenType, ShoppingItem,
 };
 use iris_infrastructure::{
-    now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient, OtlpExporter,
-    RumqttcAdapter, SlackClient, TraceContext, VoiceIntentEngine,
+    now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient,
+    JiraPrValidatorClient, OtlpExporter, RumqttcAdapter, SlackClient, TraceContext,
+    VoiceIntentEngine,
 };
 use prometheus::{Encoder, TextEncoder};
 use serde::Deserialize;
@@ -39,6 +40,7 @@ pub struct AppState {
     pub ender: Arc<EnderClient>,
     pub slack: Arc<SlackClient>,
     pub amaraki: Arc<AmarakiClient>,
+    pub cockpit: Arc<JiraPrValidatorClient>,
     pub otlp: Arc<OtlpExporter>,
     pub audit: Arc<AuditLogger>,
     pub auth: AuthConfig,
@@ -129,6 +131,11 @@ pub fn api_router(state: AppState) -> Router {
             get(get_printer3d_camera_snapshot),
         )
         .route("/api/section9/actions", get(get_section9_actions))
+        .route("/api/cockpit/overview", get(get_cockpit_overview))
+        .route(
+            "/api/cockpit/agents/avatars/{name}",
+            get(get_cockpit_agent_avatar),
+        )
         .route("/api/hitl/decisions", get(get_hitl_decisions))
         .route("/api/audit", get(get_audit_log))
         .route("/ws", get(ws_handler))
@@ -1655,6 +1662,45 @@ async fn get_section9_actions(State(state): State<AppState>) -> impl IntoRespons
     }
 }
 
+const FALLBACK_AGENT_AVATAR_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect width="64" height="64" rx="16" fill="#0f172a"/><rect x="14" y="18" width="36" height="28" rx="8" fill="#1e293b" stroke="#38bdf8" stroke-width="2.5"/><circle cx="25" cy="31" r="4" fill="#38bdf8"/><circle cx="39" cy="31" r="4" fill="#38bdf8"/><path d="M24 40h16" stroke="#94a3b8" stroke-width="2.5" stroke-linecap="round"/><path d="M32 10v8" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/><circle cx="32" cy="9" r="3" fill="#38bdf8"/></svg>"##;
+
+/// GET /api/cockpit/overview — vue Cockpit PRs/Agents simplifiée en lecture seule (Issue #11)
+async fn get_cockpit_overview(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.controller.snapshot().await;
+    let overview = state
+        .cockpit
+        .fetch_overview(&state.amaraki, &snap.agent_reports)
+        .await;
+    Json(overview).into_response()
+}
+
+/// GET /api/cockpit/agents/avatars/{name} — proxy lecture seule des avatars Amaraki avec fallback SVG
+async fn get_cockpit_agent_avatar(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    match state.amaraki.fetch_avatar(&name).await {
+        Ok((content_type, bytes)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/svg+xml".to_string()),
+                (header::CACHE_CONTROL, "public, max-age=300".to_string()),
+            ],
+            FALLBACK_AGENT_AVATAR_SVG.as_bytes().to_vec(),
+        )
+            .into_response(),
+    }
+}
+
 /// POST /api/agent/notify — push notification avec retry (Issue #3)
 /// Body: { "title": "...", "message": "...", "severity": "CRITICAL|WARNING|INFO", "screen_id": "..." }
 #[derive(serde::Deserialize)]
@@ -2066,7 +2112,7 @@ mod tests {
     use axum::http::Request;
     use iris_application::StateRepository;
     use iris_core::{IrisPersistedState, Result as IrisResult};
-    use iris_infrastructure::JsonFileRepository;
+    use iris_infrastructure::{JsonFileRepository, DEFAULT_JIRA_PR_VALIDATOR_URL};
     use tower::ServiceExt;
 
     struct InMemRepo;
@@ -2100,6 +2146,9 @@ mod tests {
             Some(url) => AmarakiClient::with_base_url(url),
             None => AmarakiClient::from_env(),
         });
+        let cockpit = Arc::new(JiraPrValidatorClient::with_base_url(
+            DEFAULT_JIRA_PR_VALIDATOR_URL,
+        ));
         let otlp = Arc::new(match otlp_url {
             Some(url) => OtlpExporter::with_endpoint(url, None),
             None => OtlpExporter::from_env(),
@@ -2114,6 +2163,7 @@ mod tests {
             ender,
             slack,
             amaraki,
+            cockpit,
             otlp,
             audit,
             auth,
@@ -2430,5 +2480,224 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(audit_path);
+    }
+
+    #[tokio::test]
+    async fn cockpit_overview_aggregates_prs_agents_pipelines_and_gracefully_degrades() {
+        let mock_app = Router::new()
+            .route(
+                "/api/prs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "totalCount": 3,
+                        "prs": [
+                            {
+                                "number": 11,
+                                "title": "Feat: Cockpit Suiveur",
+                                "url": "https://github.com/JZacharie/Iris/pull/11",
+                                "repo": "Iris",
+                                "nameWithOwner": "JZacharie/Iris",
+                                "author": "JZacharie",
+                                "isBot": false,
+                                "isDraft": false,
+                                "updatedAt": "2026-12-06T12:00:00Z",
+                                "labels": [{"name": "status/in-review", "color": "0e8a16"}]
+                            },
+                            {
+                                "number": 12,
+                                "title": "chore(deps): update rust",
+                                "url": "https://github.com/JZacharie/Iris/pull/12",
+                                "repo": "Iris",
+                                "nameWithOwner": "JZacharie/Iris",
+                                "author": "renovate[bot]",
+                                "isBot": true,
+                                "isDraft": true,
+                                "updatedAt": "2026-12-06T11:00:00Z",
+                                "labels": []
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/pipelines",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "reposChecked": 10,
+                        "activeCount": 1,
+                        "runningCount": 1,
+                        "queuedCount": 0,
+                        "failedRecentCount": 0,
+                        "checkedAt": "2026-12-06T12:05:00Z",
+                        "runs": [
+                            {
+                                "id": 9001,
+                                "repo": "Iris",
+                                "nameWithOwner": "JZacharie/Iris",
+                                "workflowName": "CI",
+                                "displayTitle": "cargo test",
+                                "status": "in_progress",
+                                "conclusion": null,
+                                "headBranch": "feat/issue-11",
+                                "htmlUrl": "https://github.com/JZacharie/Iris/actions/runs/9001",
+                                "updatedAt": "2026-12-06T12:04:00Z",
+                                "actor": "JZacharie"
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/jobs/running",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "jobs": [
+                            {
+                                "job_id": "job-42",
+                                "agent_name": "agent-issue-delivery",
+                                "model": "Gemini 4 Hydrogen",
+                                "status": "running",
+                                "started_at": "2026-12-06T12:00:00Z",
+                                "issue": {
+                                    "repo": "JZacharie/Iris",
+                                    "number": 11,
+                                    "title": "Cockpit Suiveur",
+                                    "url": "https://github.com/JZacharie/Iris/issues/11",
+                                    "planned_tokens": 100000,
+                                    "planned_tokens_label": "100k"
+                                },
+                                "token_usage": {
+                                    "available": true,
+                                    "total_tokens": 25000,
+                                    "input_tokens": 20000,
+                                    "output_tokens": 5000
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/agents/avatars/agent-issue-delivery",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "image/png")],
+                        vec![137u8, 80, 78, 71],
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_url = format!("http://{addr}");
+        let mut state = test_state_with_endpoints(
+            AuthConfig::for_tests(Some("secret"), None, false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+            Some(base_url.clone()),
+            None,
+        );
+        state.cockpit = Arc::new(JiraPrValidatorClient::with_base_url(&base_url));
+        let app = api_router(state);
+
+        // 1. Nominal aggregation without auth (public read-only route)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cockpit/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["readOnly"], true);
+        assert_eq!(json["cockpitUrl"], "https://jira-prs.p.zacharie.org/");
+        assert_eq!(json["prs"]["available"], true);
+        assert_eq!(json["prs"]["total"], 3);
+        assert_eq!(json["prs"]["human"], 1);
+        assert_eq!(json["prs"]["bot"], 1);
+        assert_eq!(json["prs"]["draft"], 1);
+        assert_eq!(json["agents"]["available"], true);
+        assert_eq!(json["agents"]["runningCount"], 1);
+        assert_eq!(
+            json["agents"]["items"][0]["avatarUrl"],
+            "/api/cockpit/agents/avatars/agent-issue-delivery"
+        );
+        assert_eq!(json["pipelines"]["available"], true);
+        assert_eq!(json["pipelines"]["activeCount"], 1);
+
+        // 2. Avatar proxy returns upstream PNG
+        let avatar_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cockpit/agents/avatars/agent-issue-delivery")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(avatar_resp.status(), StatusCode::OK);
+        assert_eq!(
+            avatar_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+
+        // 3. Graceful degradation when upstream services are unreachable
+        let mut degraded_state = test_state_with_endpoints(
+            AuthConfig::for_tests(None, None, false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+            Some("http://127.0.0.1:9".to_string()),
+            None,
+        );
+        degraded_state.cockpit =
+            Arc::new(JiraPrValidatorClient::with_base_url("http://127.0.0.1:9"));
+        let degraded_app = api_router(degraded_state);
+
+        let degraded_resp = degraded_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cockpit/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(degraded_resp.status(), StatusCode::OK);
+        let degraded_body = axum::body::to_bytes(degraded_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let degraded_json: Value = serde_json::from_slice(&degraded_body).unwrap();
+        assert_eq!(degraded_json["readOnly"], true);
+        assert_eq!(degraded_json["prs"]["available"], false);
+        assert_eq!(degraded_json["agents"]["available"], false);
+        assert_eq!(degraded_json["pipelines"]["available"], false);
+
+        // Avatar fallback returns SVG 200 when Amaraki is unreachable
+        let fallback_avatar = degraded_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cockpit/agents/avatars/unknown-agent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback_avatar.status(), StatusCode::OK);
+        assert_eq!(
+            fallback_avatar.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
     }
 }
