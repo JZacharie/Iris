@@ -136,6 +136,9 @@ pub fn api_router(state: AppState) -> Router {
             "/api/cockpit/agents/avatars/{name}",
             get(get_cockpit_agent_avatar),
         )
+        .route("/api/openui/spec", get(get_openui_spec))
+        .route("/api/openui/poc", get(get_openui_poc))
+        .route("/api/openui/validate", post(validate_openui))
         .route("/api/hitl/decisions", get(get_hitl_decisions))
         .route("/api/audit", get(get_audit_log))
         .route("/ws", get(ws_handler))
@@ -1701,6 +1704,34 @@ async fn get_cockpit_agent_avatar(
     }
 }
 
+/// GET /api/openui/spec — catalogue contraint OpenUI Lang pour les agents Section 9 (Issue #13)
+async fn get_openui_spec() -> impl IntoResponse {
+    Json(iris_core::openui_catalog_spec())
+}
+
+/// GET /api/openui/poc — exemples OpenUI Lang générés depuis l'état réel Iris (Issue #13)
+async fn get_openui_poc(State(state): State<AppState>) -> impl IntoResponse {
+    let snap = state.controller.snapshot().await;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    Json(iris_core::build_openui_poc_bundle(&snap.infra, now_ms))
+}
+
+#[derive(serde::Deserialize)]
+struct OpenUiValidatePayload {
+    code: String,
+}
+
+/// POST /api/openui/validate — validation & assainissement XSS d'un payload OpenUI Lang (Issue #13)
+async fn validate_openui(Json(payload): Json<OpenUiValidatePayload>) -> impl IntoResponse {
+    let result = iris_core::validate_openui_lang(&payload.code);
+    let status = if result.valid {
+        StatusCode::OK
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    (status, Json(result))
+}
+
 /// POST /api/agent/notify — push notification avec retry (Issue #3)
 /// Body: { "title": "...", "message": "...", "severity": "CRITICAL|WARNING|INFO", "screen_id": "..." }
 #[derive(serde::Deserialize)]
@@ -2699,5 +2730,61 @@ mod tests {
             fallback_avatar.headers().get(header::CONTENT_TYPE).unwrap(),
             "image/svg+xml"
         );
+    }
+
+    #[tokio::test]
+    async fn openui_spec_poc_and_validate_routes_work() {
+        let state = test_state(
+            AuthConfig::for_tests(None, None, true),
+            "ws://127.0.0.1:8998/ws".to_string(),
+        );
+        let app = api_router(state);
+
+        let spec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openui/spec")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let spec_body = axum::body::to_bytes(spec_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spec_json: Value = serde_json::from_slice(&spec_body).unwrap();
+        assert_eq!(spec_json["standard"], "thesysdev/openui (OpenUI Lang)");
+
+        let poc_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openui/poc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poc_resp.status(), StatusCode::OK);
+        let poc_body = axum::body::to_bytes(poc_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let poc_json: Value = serde_json::from_slice(&poc_body).unwrap();
+        assert_eq!(poc_json["examples"].as_array().unwrap().len(), 2);
+
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/openui/validate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"code":"root = ScriptTag(\"xss\")"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

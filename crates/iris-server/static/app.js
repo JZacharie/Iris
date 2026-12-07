@@ -730,6 +730,127 @@ function matchesAgentFilter(r, filterKey) {
   return r.agentName === filterKey;
 }
 
+let showOpenUiPocPanel = false;
+let openUiPocBundle = null;
+let openUiPlaygroundCode = `root = Card([hdr, badge, metrics, actions])
+hdr = Header("Bac à sable OpenUI Lang", "Modifiez ce DSL pour tester le rendu sécurisé")
+badge = StatusBadge("POC Actif", "info")
+metrics = MetricGrid([m1, m2])
+m1 = MetricTile("Standard", "thesysdev/openui", "OpenUI Lang", "ok")
+m2 = MetricTile("Sécurité", "XSS-Safe", "Zéro innerHTML", "ok")
+actions = ActionBar([btn1])
+btn1 = ActionButton("🩺 Diagnostiquer K8s", "cluster_diagnose", "", "primary")`;
+
+const OPENUI_XSS_TEST_PAYLOAD = `root = Card([hdr, bad_comp, bad_btn1, bad_btn2])
+hdr = Header("<script>alert('XSS')</script>", "<img src=x onerror=alert(1)>")
+bad_comp = ScriptTag("alert('bloqué')")
+bad_btn1 = ActionButton("Lien malveillant", "open_url", "javascript:alert(1)", "crit")
+bad_btn2 = ActionButton("Action interdite", "eval_js", "document.cookie", "crit")`;
+
+function handleOpenUiAction(evt) {
+  if (!evt || !evt.action) return;
+  if (evt.action === "open_url" && window.IrisOpenUI?.isSafeUrl(evt.target)) {
+    window.open(evt.target, "_blank", "noopener,noreferrer");
+  } else if (evt.action === "cluster_diagnose") {
+    api("/api/cluster/diagnose", "POST", {}).then((res) => {
+      agentTriggerStatusMsg = res?.error
+        ? `❌ Diagnostic K8s : ${res.error}`
+        : "🩺 Diagnostic K8s jo3 déclenché via OpenUI ActionButton.";
+      const stage = document.getElementById("stage");
+      if (stage) renderOrgAgents(stage, currentSnapshot);
+    }).catch((err) => {
+      agentTriggerStatusMsg = `❌ Erreur réseau : ${err?.message || err}`;
+    });
+  } else if (evt.action === "refresh_cockpit") {
+    openUiPocBundle = null;
+    refreshState().then(() => {
+      const stage = document.getElementById("stage");
+      if (stage) renderOrgAgents(stage, currentSnapshot);
+    });
+  } else if (evt.action === "copy_text" && evt.target && navigator.clipboard) {
+    navigator.clipboard.writeText(String(evt.target)).catch(() => {});
+  }
+}
+
+async function hydrateOpenUiPocPanel() {
+  const examplesHost = document.getElementById("openui-poc-examples");
+  if (!examplesHost || !window.IrisOpenUI) return;
+  try {
+    if (!openUiPocBundle) {
+      openUiPocBundle = await api("/api/openui/poc");
+    }
+    const examples = openUiPocBundle?.examples || [];
+    examplesHost.textContent = "";
+    if (!examples.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--muted)";
+      empty.textContent = "Aucun exemple OpenUI disponible.";
+      examplesHost.appendChild(empty);
+    } else {
+      for (const ex of examples) {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.style.padding = "14px";
+        const title = document.createElement("div");
+        title.style.fontWeight = "700";
+        title.style.marginBottom = "4px";
+        title.textContent = ex.title;
+        const desc = document.createElement("div");
+        desc.style.fontSize = "12px";
+        desc.style.color = "var(--muted)";
+        desc.style.marginBottom = "10px";
+        desc.textContent = ex.description;
+        const mount = document.createElement("div");
+        card.appendChild(title);
+        card.appendChild(desc);
+        card.appendChild(mount);
+        window.IrisOpenUI.renderInto(mount, ex.code, { onAction: handleOpenUiAction });
+        examplesHost.appendChild(card);
+      }
+    }
+  } catch (err) {
+    examplesHost.textContent = `Erreur chargement POC OpenUI : ${err?.message || err}`;
+  }
+
+  const pgInput = document.getElementById("openui-playground-input");
+  const pgPreview = document.getElementById("openui-playground-preview");
+  const pgStatus = document.getElementById("openui-playground-status");
+  if (pgInput && pgPreview) {
+    window.IrisOpenUI.renderInto(pgPreview, pgInput.value, { onAction: handleOpenUiAction });
+    pgInput.oninput = () => {
+      openUiPlaygroundCode = pgInput.value;
+      window.IrisOpenUI.renderInto(pgPreview, pgInput.value, {
+        streaming: true,
+        onAction: handleOpenUiAction,
+      });
+    };
+  }
+  const btnXss = document.getElementById("btn-openui-test-xss");
+  if (btnXss && pgInput && pgPreview) {
+    btnXss.onclick = async () => {
+      pgInput.value = OPENUI_XSS_TEST_PAYLOAD;
+      openUiPlaygroundCode = OPENUI_XSS_TEST_PAYLOAD;
+      window.IrisOpenUI.renderInto(pgPreview, OPENUI_XSS_TEST_PAYLOAD, {
+        onAction: handleOpenUiAction,
+      });
+      if (pgStatus) {
+        try {
+          const res = await fetch("/api/openui/validate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: OPENUI_XSS_TEST_PAYLOAD }),
+          });
+          const data = await res.json();
+          const codes = (data.issues || []).map((i) => i.code).join(", ");
+          pgStatus.textContent = `🛡️ Serveur HTTP ${res.status} — valid=${data.valid} — menaces bloquées : ${codes}`;
+        } catch (err) {
+          pgStatus.textContent = `🛡️ Rendu client neutralisé (validation serveur indisponible)`;
+        }
+      }
+    };
+  }
+}
+
 function renderOrgAgents(stage, snap) {
   const reports = snap.agentReports || [];
   const openPrs = snap.infra?.openPrs || [];
@@ -767,10 +888,39 @@ function renderOrgAgents(stage, snap) {
         </div>
         <div class="row">
           <button class="btn primary" id="btn-launch-pr-upgrade">🚀 Lancer Upgrade PRs</button>
+          <button class="btn" id="btn-toggle-openui-poc">${showOpenUiPocPanel ? "✕ Fermer OpenUI POC" : "✨ OpenUI POC"}</button>
           <button class="btn" id="btn-toggle-agent-form">${showTriggerAgentForm ? "✕ Fermer formulaire" : "🛠️ Nouvelle Mission Antigravity"}</button>
           <button class="btn" id="btn-agents-refresh">↻ Synchroniser</button>
         </div>
       </div>
+
+      ${showOpenUiPocPanel ? `
+        <div class="card" id="openui-poc-panel" style="margin-bottom:16px;border-color:rgba(56,189,248,0.45);">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <div>
+              <h3>✨ OpenUI Generative UI (POC — thesysdev/openui)</h3>
+              <div style="font-size:12px;color:var(--muted);">Rendu dynamique streaming-first par catalogue contraint & sans innerHTML (Issue #13)</div>
+            </div>
+            <span class="openui-badge tone-ok">🛡️ XSS-Safe Sandbox</span>
+          </div>
+          <div id="openui-poc-examples" class="openui-poc-grid">
+            <div style="color:var(--muted);font-size:13px;">Chargement des composants OpenUI…</div>
+          </div>
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+              <strong style="font-size:13px;">🧪 Bac à sable OpenUI Lang & Vérification XSS</strong>
+              <button class="btn" id="btn-openui-test-xss">🧪 Tester payload XSS</button>
+            </div>
+            <div class="openui-poc-grid">
+              <div>
+                <textarea id="openui-playground-input" class="openui-playground-textarea">${escapeHtml(openUiPlaygroundCode)}</textarea>
+                <div id="openui-playground-status" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+              </div>
+              <div id="openui-playground-preview"></div>
+            </div>
+          </div>
+        </div>
+      ` : ""}
 
       ${agentTriggerStatusMsg ? `
         <div class="card" style="margin-bottom:14px;border-left:4px solid var(--primary);padding:10px 14px;">
@@ -872,7 +1022,7 @@ function renderOrgAgents(stage, snap) {
                       ${isExpanded ? "▲ Réduire le rapport" : "▼ Afficher le rapport complet"}
                     </button>
                   </div>
-                  ${isExpanded ? `<pre class="report-pre">${escapeHtml(outputText)}</pre>` : ""}
+                  ${isExpanded ? `<div class="openui-report-mount" data-report-id="${escapeHtml(r.id)}"></div><pre class="report-pre">${escapeHtml(outputText)}</pre>` : ""}
                 </div>
               ` : `<div style="font-size:12px;color:var(--muted);">${r.status === "running" ? "⏳ Collecte du rapport en cours après exécution du pod…" : "Aucun log ou rapport détaillé disponible."}</div>`}
             </div>
@@ -920,6 +1070,30 @@ function renderOrgAgents(stage, snap) {
       }
       renderOrgAgents(stage, currentSnapshot || snap);
     };
+  }
+
+  const btnToggleOpenUi = document.getElementById("btn-toggle-openui-poc");
+  if (btnToggleOpenUi) {
+    btnToggleOpenUi.onclick = () => {
+      showOpenUiPocPanel = !showOpenUiPocPanel;
+      renderOrgAgents(stage, currentSnapshot || snap);
+    };
+  }
+
+  if (showOpenUiPocPanel) {
+    hydrateOpenUiPocPanel();
+  }
+
+  if (window.IrisOpenUI) {
+    stage.querySelectorAll(".openui-report-mount").forEach((mount) => {
+      const rid = mount.getAttribute("data-report-id");
+      const report = reports.find((item) => item.id === rid);
+      const raw = report?.output || report?.summaryNote || "";
+      const blocks = window.IrisOpenUI.extractOpenUiBlocks(raw);
+      if (blocks.length) {
+        window.IrisOpenUI.renderInto(mount, blocks[0], { onAction: handleOpenUiAction });
+      }
+    });
   }
 
   const btnToggleForm = document.getElementById("btn-toggle-agent-form");
