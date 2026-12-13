@@ -2813,6 +2813,37 @@ function renderLifeInfra(stage, snap) {
         </div>
       </div>
 
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;flex-wrap:wrap;gap:8px;">
+          <div class="row" style="gap:8px;">
+            <h3>🏃 GitHub Actions Runners (ARC)</h3>
+            <span class="badge">5 scale sets • DinD • amd64</span>
+          </div>
+          <div class="row" style="gap:8px;">
+            <a class="btn" href="https://grafana.zacharie.org/d/jo3-arc-runners" target="_blank" rel="noopener" style="padding:5px 12px;font-size:12px;text-decoration:none;">📊 Grafana ARC</a>
+            <a class="btn" href="https://o2-openobserve.p.zacharie.org/web/dashboards" target="_blank" rel="noopener" style="padding:5px 12px;font-size:12px;text-decoration:none;">🔭 OpenObserve ARC</a>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;">
+          ${[
+            { repo: "JZacharie/jo3", label: "jo3-runner", min: 0, max: 3 },
+            { repo: "JZacharie/Pylos", label: "pylos-runner", min: 0, max: 3 },
+            { repo: "JZacharie/Amaraki", label: "amaraki-runner", min: 0, max: 2 },
+            { repo: "JZacharie/helmscharts", label: "helmscharts-runner", min: 0, max: 2 },
+            { repo: "JZacharie/Kusanagi", label: "kusanagi-runner", min: 0, max: 2 },
+          ].map((r) => `
+            <a href="https://github.com/${r.repo}/settings/actions/runners" target="_blank" rel="noopener" class="node-card" style="text-decoration:none;color:inherit;display:block;">
+              <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                <strong style="font-size:13px;">${escapeHtml(r.label)}</strong>
+                <span style="font-size:11px;color:var(--ok);font-weight:700;">● ARC</span>
+              </div>
+              <div style="font-size:11px;color:var(--muted);">${escapeHtml(r.repo)}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:4px;">Scale ${r.min} → ${r.max} • DinD • amd64</div>
+            </a>
+          `).join("")}
+        </div>
+      </div>
+
       ${proxmoxNodes.length ? `
         <div class="card" style="margin-bottom:16px;">
           <div class="row" style="justify-content:space-between;margin-bottom:10px;">
