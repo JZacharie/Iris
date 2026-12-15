@@ -30,6 +30,7 @@ impl JsonFileRepository {
             drive_orders: vec![],
             agent_reports: vec![],
             hitl_decisions: vec![],
+            org_reports: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }
@@ -196,6 +197,16 @@ impl JsonFileRepository {
                 id: "org-cockpit".to_string(),
                 name: "Cockpit (Suiveur)".to_string(),
                 screen_type: ScreenType::OrgCockpit,
+                url: String::new(),
+                kiosk_mode: true,
+                auto_refresh_seconds: 0,
+                enabled: true,
+                is_alert_target: false,
+            },
+            DisplayScreen {
+                id: "org-reports".to_string(),
+                name: "Rapports & Synthèses".to_string(),
+                screen_type: ScreenType::OrgReports,
                 url: String::new(),
                 kiosk_mode: true,
                 auto_refresh_seconds: 0,
@@ -382,6 +393,25 @@ impl StateRepository for JsonFileRepository {
                             id: "org-cockpit".to_string(),
                             name: "Cockpit (Suiveur)".to_string(),
                             screen_type: ScreenType::OrgCockpit,
+                            url: String::new(),
+                            kiosk_mode: true,
+                            auto_refresh_seconds: 0,
+                            enabled: true,
+                            is_alert_target: false,
+                        },
+                    );
+                }
+                if !state
+                    .screens
+                    .iter()
+                    .any(|s| s.screen_type == ScreenType::OrgReports)
+                {
+                    state.screens.insert(
+                        5.min(state.screens.len()),
+                        DisplayScreen {
+                            id: "org-reports".to_string(),
+                            name: "Rapports & Synthèses".to_string(),
+                            screen_type: ScreenType::OrgReports,
                             url: String::new(),
                             kiosk_mode: true,
                             auto_refresh_seconds: 0,

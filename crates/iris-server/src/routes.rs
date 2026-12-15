@@ -13,7 +13,7 @@ use iris_application::IrisController;
 use iris_core::{
     ActiveAlert, AgentUpgradeReport, AlertSeverity, AuditLogEntry, CommsStatus, DeckButton,
     DisplayScreen, DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings, IrisSnapshot,
-    OrgEvent, OrgMail, PcTelemetry, ScreenType, ShoppingItem,
+    OrgEvent, OrgMail, OrgReport, PcTelemetry, ScreenType, ShoppingItem,
 };
 use iris_infrastructure::{
     now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient,
@@ -124,6 +124,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/renders/{id}", get(get_screen_render))
         .route("/api/renders/{id}/meta", get(get_render_meta))
         .route("/api/state", get(get_state))
+        .route("/api/reports", get(get_org_reports))
         .route("/api/agents/reports", get(get_agent_reports))
         .route("/api/printer3d/status", get(get_printer3d_status))
         .route(
@@ -172,6 +173,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/home/cleardrive/{id}", delete(delete_drive_order))
         .route("/api/pc/telemetry", post(update_pc_telemetry))
         .route("/api/infra/proxmox/update", post(update_proxmox_vms))
+        .route("/api/reports", post(post_org_report))
         .route("/api/agents/reports", post(post_agent_report))
         .route("/api/agents/trigger", post(trigger_amaraki_agent))
         .route("/api/voice/intent", post(post_voice_intent))
@@ -617,6 +619,60 @@ async fn update_proxmox_vms(State(state): State<AppState>) -> impl IntoResponse 
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct OrgReportsQuery {
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    period: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_org_reports(
+    State(state): State<AppState>,
+    Query(query): Query<OrgReportsQuery>,
+) -> Json<Vec<OrgReport>> {
+    let mut reports = state.controller.snapshot().await.org_reports;
+    if let Some(date) = query
+        .date
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        reports.retain(|r| r.date == date);
+    }
+    if let Some(period) = query
+        .period
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        reports.retain(|r| r.period.eq_ignore_ascii_case(period));
+    }
+    if let Some(limit) = query.limit {
+        reports.truncate(limit);
+    }
+    Json(reports)
+}
+
+async fn post_org_report(State(state): State<AppState>, Json(report): Json<OrgReport>) -> Response {
+    let has_content = !report.title.trim().is_empty()
+        || !report.executive_summary.trim().is_empty()
+        || !report.entries.is_empty();
+    if !has_content {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "OrgReport must contain at least a title, executiveSummary, or entries"
+            })),
+        )
+            .into_response();
+    }
+    let snapshot = state.controller.upsert_org_report(report).await;
+    (StatusCode::OK, Json(snapshot)).into_response()
 }
 
 async fn get_agent_reports(State(state): State<AppState>) -> Json<Vec<AgentUpgradeReport>> {
@@ -2786,5 +2842,148 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn org_reports_api_persists_filters_and_requires_auth() {
+        let state = test_state(
+            AuthConfig::for_tests(Some("report-secret"), None, false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+        );
+        let app = api_router(state);
+
+        // Unauthorized POST must fail with 401
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"date":"2026-12-15","title":"Daily"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Empty payload must fail with 400 when authenticated
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports")
+                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"date":"2026-12-15"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid POST with Bearer token succeeds
+        let payload = serde_json::json!({
+            "date": "2026-12-15",
+            "period": "daily",
+            "title": "Synthèse Section 9",
+            "executiveSummary": "Livraison continue sur Iris et jo3.",
+            "metrics": {
+                "activeRepos": 3,
+                "prsMerged": 4,
+                "issuesResolved": 5,
+                "keyGains": ["Observabilité renforcée", "Moins de dette CI"]
+            },
+            "entries": [
+                {
+                    "title": "Page Rapports Iris",
+                    "what": "Ajout de ORG_REPORTS et /api/reports",
+                    "why": "Centraliser les synthèses quotidiennes",
+                    "gain": "Visibilité immédiate sur l'impact",
+                    "repo": "JZacharie/Iris",
+                    "links": [
+                        { "label": "Issue #15", "url": "https://github.com/JZacharie/Iris/issues/15" },
+                        "https://github.com/JZacharie/Iris"
+                    ]
+                }
+            ],
+            "author": "amaraki-reporter"
+        });
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports")
+                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+
+        // Second report on another date
+        let older_payload = serde_json::json!({
+            "date": "2026-12-14",
+            "period": "daily",
+            "title": "Synthèse veille",
+            "executiveSummary": "Maintenance cluster."
+        });
+        let older_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/reports")
+                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(older_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(older_resp.status(), StatusCode::OK);
+
+        // GET /api/reports returns sorted reports (newest date first)
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/reports")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let reports: Vec<OrgReport> = serde_json::from_slice(&list_body).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].date, "2026-12-15");
+        assert_eq!(reports[0].entries[0].links.len(), 2);
+        assert_eq!(reports[1].date, "2026-12-14");
+
+        // GET /api/reports?date=2026-12-14 filters accurately
+        let filtered_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/reports?date=2026-12-14")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_resp.status(), StatusCode::OK);
+        let filtered_body = axum::body::to_bytes(filtered_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let filtered: Vec<OrgReport> = serde_json::from_slice(&filtered_body).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "Synthèse veille");
     }
 }
