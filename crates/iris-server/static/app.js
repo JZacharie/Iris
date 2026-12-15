@@ -197,6 +197,7 @@ const SCREEN_ICONS = {
   ORG_LIFE_INFRA: "☸️",
   ORG_AGENTS: "🤖",
   ORG_COCKPIT: "🛰️",
+  ORG_REPORTS: "📑",
   ORG_3D_PRINT: "🖨️",
   ORG_NEWS: "📰",
   ORG_AGENDA: "📅",
@@ -224,6 +225,10 @@ function screenBadge(s, snap) {
     const reports = snap.agentReports || [];
     const running = reports.filter((r) => r.status === "running").length;
     if (running > 0) return `${running}⏳`;
+    return reports.length > 0 ? String(reports.length) : "";
+  }
+  if (s.type === "ORG_REPORTS") {
+    const reports = snap.orgReports || [];
     return reports.length > 0 ? String(reports.length) : "";
   }
   if (s.type === "ORG_NEWS") {
@@ -258,7 +263,7 @@ function renderHud(snap) {
     configMenuBtn.classList.toggle("active", activeViewMode === "CONFIG");
   }
 
-  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_COCKPIT", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
+  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_COCKPIT", "ORG_REPORTS", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
   const groups = [
     { title: "Quotidien & Maison", items: enabledScreens.filter((s) => orgTypes.has(s.type)) },
     { title: "Observabilité & Poste", items: enabledScreens.filter((s) => !orgTypes.has(s.type)) }
@@ -638,6 +643,7 @@ function renderStage(snap) {
   else if (screen.type === "ORG_LIFE_INFRA") renderLifeInfra(stage, snap);
   else if (screen.type === "ORG_AGENTS") renderOrgAgents(stage, snap);
   else if (screen.type === "ORG_COCKPIT") renderOrgCockpit(stage, snap);
+  else if (screen.type === "ORG_REPORTS") renderOrgReports(stage, snap);
   else if (screen.type === "ORG_3D_PRINT" || screen.type === "ORG3_D_PRINT") renderOrg3DPrint(stage, snap);
   else if (screen.type === "ORG_NEWS") renderOrgNews(stage, snap);
   else if (screen.type === "ORG_STREAM_DECK") renderStreamDeck(stage, snap);
@@ -653,6 +659,240 @@ let activeAgentsFilter = "ALL";
 let showTriggerAgentForm = false;
 let expandedReportIds = new Set();
 let collapsedReportIds = new Set();
+let selectedOrgReportId = null;
+let activeOrgReportPeriodFilter = "ALL";
+
+function sanitizeReportUrl(url) {
+  const raw = String(url || "").trim();
+  return /^https?:\/\//i.test(raw) ? raw : "";
+}
+
+function formatReportPeriodLabel(period) {
+  const p = String(period || "daily").toLowerCase();
+  if (p === "weekly") return "Hebdomadaire";
+  if (p === "monthly") return "Mensuel";
+  if (p === "incident") return "Incident";
+  return "Quotidien";
+}
+
+function renderOrgReports(stage, snap) {
+  const allReports = Array.isArray(snap?.orgReports) ? snap.orgReports : [];
+  const filteredReports = activeOrgReportPeriodFilter === "ALL"
+    ? allReports
+    : allReports.filter((r) => String(r.period || "daily").toLowerCase() === activeOrgReportPeriodFilter);
+
+  const selected = filteredReports.find((r) => r.id === selectedOrgReportId)
+    || filteredReports[0]
+    || allReports[0]
+    || null;
+  if (selected) {
+    selectedOrgReportId = selected.id;
+  }
+
+  const periodOptions = [
+    { key: "ALL", label: "Tous" },
+    { key: "daily", label: "Quotidiens" },
+    { key: "weekly", label: "Hebdomadaires" }
+  ];
+
+  const selectHtml = filteredReports.length > 0
+    ? `<select class="reports-select" id="reports-date-select" aria-label="Sélectionner un rapport">
+        ${filteredReports.map((r) => {
+          const isSel = selected && r.id === selected.id ? "selected" : "";
+          const label = `${r.date || "Sans date"} — ${r.title || formatReportPeriodLabel(r.period)}`;
+          return `<option value="${escapeHtml(r.id)}" ${isSel}>${escapeHtml(label)}</option>`;
+        }).join("")}
+      </select>`
+    : "";
+
+  const historyPillsHtml = filteredReports.slice(0, 10).map((r) => {
+    const activeCls = selected && r.id === selected.id ? "active" : "";
+    const entriesCount = Array.isArray(r.entries) ? r.entries.length : 0;
+    return `
+      <button class="reports-history-pill ${activeCls}" data-report-id="${escapeHtml(r.id)}">
+        <span>📅 ${escapeHtml(r.date || "—")}</span>
+        <span>· ${escapeHtml(formatReportPeriodLabel(r.period))}</span>
+        ${entriesCount > 0 ? `<span>(${entriesCount})</span>` : ""}
+      </button>
+    `;
+  }).join("");
+
+  let bodyHtml = "";
+  if (!selected) {
+    bodyHtml = `
+      <div class="reports-empty">
+        <div style="font-size:36px;margin-bottom:10px;">📑</div>
+        <h3 style="margin:0 0 8px 0;color:var(--text);">Aucun rapport enregistré</h3>
+        <p style="margin:0 auto;max-width:520px;line-height:1.5;">
+          Les synthèses quotidiennes et hebdomadaires envoyées par Amaraki via <code>POST /api/reports</code> apparaîtront ici avec leur résumé exécutif, leurs métriques et les cartes Quoi / Pourquoi / Gain.
+        </p>
+      </div>
+    `;
+  } else {
+    const m = selected.metrics || {};
+    const entries = Array.isArray(selected.entries) ? selected.entries : [];
+    const keyGains = Array.isArray(m.keyGains) ? m.keyGains : [];
+    const updatedLabel = selected.updatedAtEpochMs
+      ? new Date(selected.updatedAtEpochMs).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })
+      : "";
+
+    const gainsHtml = keyGains.length > 0
+      ? `<div class="reports-gains-row">
+          ${keyGains.map((g) => `<span class="reports-gain-chip">✨ ${escapeHtml(g)}</span>`).join("")}
+        </div>`
+      : "";
+
+    const entriesHtml = entries.length > 0
+      ? `<div class="reports-entries-grid">
+          ${entries.map((e) => {
+            const links = (Array.isArray(e.links) ? e.links : [])
+              .map((lnk) => {
+                const href = sanitizeReportUrl(lnk?.url);
+                if (!href) return "";
+                const label = lnk?.label || "Lien";
+                return `<a class="reports-link-pill" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(label)} ↗</a>`;
+              })
+              .filter(Boolean)
+              .join("");
+
+            return `
+              <article class="reports-entry-card">
+                <div class="reports-entry-head">
+                  <h3 class="reports-entry-title">${escapeHtml(e.title || "Réalisation")}</h3>
+                  ${e.repo ? `<span class="reports-repo-badge">${escapeHtml(e.repo)}</span>` : ""}
+                </div>
+                <div class="reports-triplet">
+                  ${e.what ? `
+                    <div class="reports-block">
+                      <div class="reports-block-label">Ce qui a été fait</div>
+                      <p class="reports-block-text">${escapeHtml(e.what)}</p>
+                    </div>
+                  ` : ""}
+                  ${e.why ? `
+                    <div class="reports-block why">
+                      <div class="reports-block-label">Pourquoi</div>
+                      <p class="reports-block-text">${escapeHtml(e.why)}</p>
+                    </div>
+                  ` : ""}
+                  ${e.gain ? `
+                    <div class="reports-block gain">
+                      <div class="reports-block-label">Gain apporté</div>
+                      <p class="reports-block-text">${escapeHtml(e.gain)}</p>
+                    </div>
+                  ` : ""}
+                </div>
+                ${links ? `<div class="reports-links">${links}</div>` : ""}
+              </article>
+            `;
+          }).join("")}
+        </div>`
+      : `<div class="reports-empty" style="padding:24px;">Aucune entrée détaillée pour ce rapport.</div>`;
+
+    bodyHtml = `
+      <section class="reports-exec-banner">
+        <div class="reports-exec-title-row">
+          <h2 class="reports-exec-title">${escapeHtml(selected.title || `Synthèse du ${selected.date || "jour"}`)}</h2>
+          <div class="reports-exec-meta">
+            <span class="cockpit-pill info">📅 ${escapeHtml(selected.date || "—")}</span>
+            <span class="cockpit-pill">${escapeHtml(formatReportPeriodLabel(selected.period))}</span>
+            ${selected.author ? `<span>✍️ ${escapeHtml(selected.author)}</span>` : ""}
+            ${updatedLabel ? `<span>🕒 ${escapeHtml(updatedLabel)}</span>` : ""}
+          </div>
+        </div>
+        ${selected.executiveSummary ? `<p class="reports-exec-summary">${escapeHtml(selected.executiveSummary)}</p>` : ""}
+        ${gainsHtml}
+      </section>
+
+      <section class="reports-kpi-grid">
+        <div class="reports-kpi-card">
+          <span class="reports-kpi-label">Dépôts actifs</span>
+          <span class="reports-kpi-value">${Number(m.activeRepos || 0)}</span>
+        </div>
+        <div class="reports-kpi-card">
+          <span class="reports-kpi-label">PRs mergées</span>
+          <span class="reports-kpi-value" style="color:#86efac;">${Number(m.prsMerged || 0)}</span>
+        </div>
+        <div class="reports-kpi-card">
+          <span class="reports-kpi-label">Issues résolues</span>
+          <span class="reports-kpi-value" style="color:#7dd3fc;">${Number(m.issuesResolved || 0)}</span>
+        </div>
+        <div class="reports-kpi-card">
+          <span class="reports-kpi-label">Réalisations</span>
+          <span class="reports-kpi-value">${entries.length}</span>
+        </div>
+      </section>
+
+      ${entriesHtml}
+    `;
+  }
+
+  stage.innerHTML = `
+    <div class="org-view">
+      <div class="reports-toolbar">
+        <div>
+          <h1 style="margin:0;font-size:22px;font-weight:800;">📑 Rapports &amp; Synthèses</h1>
+          <div style="font-size:13px;color:var(--muted);margin-top:2px;">
+            Historique structuré des livraisons, décisions et gains mesurés (${allReports.length} rapport${allReports.length > 1 ? "s" : ""})
+          </div>
+        </div>
+        <div class="reports-controls">
+          ${periodOptions.map((opt) => `
+            <button class="btn ${activeOrgReportPeriodFilter === opt.key ? "primary" : ""}" data-report-period="${opt.key}">
+              ${escapeHtml(opt.label)}
+            </button>
+          `).join("")}
+          ${selectHtml}
+          <button class="btn" id="btn-reports-refresh">↻ Actualiser</button>
+        </div>
+      </div>
+      ${historyPillsHtml ? `<div class="reports-history-strip">${historyPillsHtml}</div>` : ""}
+      ${bodyHtml}
+    </div>
+  `;
+
+  const dateSelect = document.getElementById("reports-date-select");
+  if (dateSelect) {
+    dateSelect.addEventListener("change", () => {
+      selectedOrgReportId = dateSelect.value;
+      renderOrgReports(stage, currentSnapshot || snap);
+    });
+  }
+
+  stage.querySelectorAll("[data-report-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectedOrgReportId = btn.getAttribute("data-report-id");
+      renderOrgReports(stage, currentSnapshot || snap);
+    });
+  });
+
+  stage.querySelectorAll("[data-report-period]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeOrgReportPeriodFilter = btn.getAttribute("data-report-period") || "ALL";
+      renderOrgReports(stage, currentSnapshot || snap);
+    });
+  });
+
+  const btnRefresh = document.getElementById("btn-reports-refresh");
+  if (btnRefresh) {
+    btnRefresh.addEventListener("click", async () => {
+      btnRefresh.disabled = true;
+      try {
+        const res = await fetch("/api/reports");
+        if (res.ok) {
+          const fresh = await res.json();
+          if (currentSnapshot) {
+            currentSnapshot.orgReports = fresh;
+          }
+          renderOrgReports(stage, currentSnapshot || { ...snap, orgReports: fresh });
+        }
+      } catch (err) {
+        console.warn("Reports refresh failed", err);
+      } finally {
+        btnRefresh.disabled = false;
+      }
+    });
+  }
+}
 let agentTriggerStatusMsg = "";
 
 const UPGRADE_AGENTS = new Set(["antigravity-pr-updater", "gitops-upgrader", "github-pr-manager"]);
@@ -3439,6 +3679,7 @@ function renderConfigPage(stage, snap) {
                 <option value="ORG_NEWS">Actualités Kusanagi</option>
                 <option value="ORG_AGENTS">Rapports Agents & Upgrades</option>
                 <option value="ORG_COCKPIT">Cockpit PRs & Agents (Suiveur)</option>
+                <option value="ORG_REPORTS">Rapports & Synthèses</option>
                 <option value="ORG_3D_PRINT">Impression 3D & Ender</option>
                 <option value="ORG_STREAM_DECK">Stream Deck & PC</option>
                 <option value="ORG_AGENDA">Org — Planning & Mails</option>

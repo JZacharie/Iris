@@ -8,8 +8,8 @@ use iris_core::{
     EcoleDirecteStatus, GitHubPrSummary, HitlDecision, HitlDecisionStatus, HomeAssistantData,
     InfraStatus, IrisCommand, IrisError, IrisPersistedState, IrisSettings, IrisSnapshot,
     KusanagiInfraData, MqttCommandParser, MqttConnectionState, OrgEvent, OrgFeedData, OrgMail,
-    OrgNote, PcTelemetry, Printer3DStatus, Result, ScreenType, ShoppingItem, SlackMessageItem,
-    VoiceIntentResult, WeatherForecast,
+    OrgNote, OrgReport, PcTelemetry, Printer3DStatus, Result, ScreenType, ShoppingItem,
+    SlackMessageItem, VoiceIntentResult, WeatherForecast,
 };
 use tokio::sync::{broadcast, RwLock};
 use tracing::{info, warn};
@@ -32,6 +32,7 @@ struct InnerState {
     drive_orders: Vec<DriveOrder>,
     agent_reports: Vec<AgentUpgradeReport>,
     hitl_decisions: Vec<HitlDecision>,
+    org_reports: Vec<OrgReport>,
     infra: InfraStatus,
     home_assistant: Option<HomeAssistantData>,
     ecoledirecte: Option<EcoleDirecteStatus>,
@@ -76,6 +77,7 @@ impl InnerState {
             drive_orders: persisted.drive_orders,
             agent_reports: persisted.agent_reports,
             hitl_decisions: persisted.hitl_decisions,
+            org_reports: persisted.org_reports,
             infra: InfraStatus::default(),
             home_assistant: None,
             ecoledirecte: None,
@@ -108,6 +110,7 @@ impl InnerState {
             drive_orders: self.drive_orders.clone(),
             agent_reports: self.agent_reports.clone(),
             hitl_decisions: self.hitl_decisions.clone(),
+            org_reports: self.org_reports.clone(),
             settings: self.settings.clone(),
             active_screen_id: self.active_screen.as_ref().map(|s| s.id.clone()),
         }
@@ -158,6 +161,7 @@ impl InnerState {
             home_assistant: self.home_assistant.clone(),
             agent_reports: self.agent_reports.clone(),
             hitl_decisions: self.hitl_decisions.clone(),
+            org_reports: self.org_reports.clone(),
             printer3d: self.printer3d.clone(),
             last_voice_intent: self.last_voice_intent.clone(),
             deck_buttons: self.deck_buttons.clone(),
@@ -213,6 +217,7 @@ fn compute_barthes_state(
                 | ScreenType::OrgNews
                 | ScreenType::OrgAgents
                 | ScreenType::OrgCockpit
+                | ScreenType::OrgReports
                 | ScreenType::Org3DPrint
         )
     }) {
@@ -691,6 +696,37 @@ impl IrisController {
             let mut state = self.inner.write().await;
             upsert_agent_report_in_list(&mut state.agent_reports, report);
             sort_and_trim_agent_reports(&mut state.agent_reports);
+            (state.snapshot(), state.to_persisted())
+        };
+        self.persist_and_broadcast(&persisted, &snapshot).await;
+        snapshot
+    }
+
+    pub async fn upsert_org_report(&self, mut report: OrgReport) -> IrisSnapshot {
+        let now_ms = Utc::now().timestamp_millis();
+        report.date = report.date.trim().to_string();
+        if report.date.is_empty() {
+            report.date = Utc::now().format("%Y-%m-%d").to_string();
+        }
+        report.period = report.period.trim().to_lowercase();
+        if report.period.is_empty() {
+            report.period = "daily".to_string();
+        }
+        if report.id.trim().is_empty() {
+            report.id = format!("{}-{}", report.date, report.period);
+        } else {
+            report.id = report.id.trim().to_string();
+        }
+        if report.created_at_epoch_ms == 0 {
+            report.created_at_epoch_ms = now_ms;
+        }
+        if report.updated_at_epoch_ms == 0 {
+            report.updated_at_epoch_ms = now_ms;
+        }
+        let (snapshot, persisted) = {
+            let mut state = self.inner.write().await;
+            upsert_org_report_in_list(&mut state.org_reports, report);
+            sort_and_trim_org_reports(&mut state.org_reports);
             (state.snapshot(), state.to_persisted())
         };
         self.persist_and_broadcast(&persisted, &snapshot).await;
@@ -1243,6 +1279,31 @@ fn sort_and_trim_agent_reports(list: &mut Vec<AgentUpgradeReport>) {
     }
 }
 
+fn upsert_org_report_in_list(list: &mut Vec<OrgReport>, mut incoming: OrgReport) {
+    if let Some(slot) = list
+        .iter_mut()
+        .find(|r| r.id == incoming.id || (r.date == incoming.date && r.period == incoming.period))
+    {
+        if slot.created_at_epoch_ms > 0 {
+            incoming.created_at_epoch_ms = slot.created_at_epoch_ms;
+        }
+        *slot = incoming;
+    } else {
+        list.push(incoming);
+    }
+}
+
+fn sort_and_trim_org_reports(list: &mut Vec<OrgReport>) {
+    list.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| b.updated_at_epoch_ms.cmp(&a.updated_at_epoch_ms))
+    });
+    if list.len() > 90 {
+        list.truncate(90);
+    }
+}
+
 fn upsert_hitl_decision_in_list(
     decisions: &mut Vec<HitlDecision>,
     incoming: HitlDecision,
@@ -1321,6 +1382,7 @@ mod tests {
             drive_orders: vec![],
             agent_reports: vec![],
             hitl_decisions: vec![],
+            org_reports: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }

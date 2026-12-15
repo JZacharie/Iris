@@ -17,6 +17,7 @@ pub enum ScreenType {
     OrgNews,
     OrgAgents,
     OrgCockpit,
+    OrgReports,
     #[serde(rename = "ORG_3D_PRINT", alias = "ORG3_D_PRINT")]
     Org3DPrint,
 }
@@ -41,6 +42,7 @@ impl ScreenType {
             Self::OrgNews => "Actualités Kusanagi",
             Self::OrgAgents => "Rapports Agents & Upgrades",
             Self::OrgCockpit => "Cockpit PRs & Agents (Suiveur)",
+            Self::OrgReports => "Rapports & Synthèses",
             Self::Org3DPrint => "Impression 3D & Ender",
         }
     }
@@ -799,6 +801,112 @@ pub struct HitlDecision {
     pub callback_url: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgReportLink {
+    #[serde(default)]
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OrgReportLinkInput {
+    Text(String),
+    Object(OrgReportLink),
+}
+
+fn deserialize_report_links<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<OrgReportLink>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let items: Vec<OrgReportLinkInput> = Vec::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| match item {
+            OrgReportLinkInput::Text(url) => {
+                let trimmed = url.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(OrgReportLink {
+                        label: "Lien".to_string(),
+                        url: trimmed,
+                    })
+                }
+            }
+            OrgReportLinkInput::Object(mut link) => {
+                link.url = link.url.trim().to_string();
+                link.label = link.label.trim().to_string();
+                if link.url.is_empty() {
+                    None
+                } else {
+                    if link.label.is_empty() {
+                        link.label = "Lien".to_string();
+                    }
+                    Some(link)
+                }
+            }
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgReportMetrics {
+    #[serde(default, alias = "active_repos")]
+    pub active_repos: u32,
+    #[serde(default, alias = "prs_merged")]
+    pub prs_merged: u32,
+    #[serde(default, alias = "issues_resolved")]
+    pub issues_resolved: u32,
+    #[serde(default, alias = "key_gains")]
+    pub key_gains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgReportEntry {
+    pub title: String,
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub gain: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default, deserialize_with = "deserialize_report_links")]
+    pub links: Vec<OrgReportLink>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgReport {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default = "default_report_period")]
+    pub period: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "executive_summary")]
+    pub executive_summary: String,
+    #[serde(default)]
+    pub metrics: OrgReportMetrics,
+    #[serde(default)]
+    pub entries: Vec<OrgReportEntry>,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default, alias = "created_at_epoch_ms")]
+    pub created_at_epoch_ms: i64,
+    #[serde(default, alias = "updated_at_epoch_ms")]
+    pub updated_at_epoch_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IrisPersistedState {
@@ -820,6 +928,8 @@ pub struct IrisPersistedState {
     pub agent_reports: Vec<AgentUpgradeReport>,
     #[serde(default)]
     pub hitl_decisions: Vec<HitlDecision>,
+    #[serde(default)]
+    pub org_reports: Vec<OrgReport>,
     pub settings: IrisSettings,
     pub active_screen_id: Option<String>,
 }
@@ -996,6 +1106,8 @@ pub struct IrisSnapshot {
     #[serde(default)]
     pub hitl_decisions: Vec<HitlDecision>,
     #[serde(default)]
+    pub org_reports: Vec<OrgReport>,
+    #[serde(default)]
     pub printer3d: Option<Printer3DStatus>,
     #[serde(default)]
     pub last_voice_intent: Option<VoiceIntentResult>,
@@ -1007,6 +1119,10 @@ pub struct IrisSnapshot {
     pub mqtt_state: MqttConnectionState,
     pub mqtt_status_detail: String,
     pub reload_counter: u64,
+}
+
+fn default_report_period() -> String {
+    "daily".to_string()
 }
 
 fn default_deck_color() -> String {
