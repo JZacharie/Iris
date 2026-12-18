@@ -632,6 +632,104 @@
     .openui-blocked { display: inline-block; padding: 4px 8px; border-radius: 7px; font-size: 11px; background: rgba(239,68,68,0.14); border: 1px dashed rgba(239,68,68,0.5); color: #fca5a5; }
     .openui-poc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
     .openui-playground-textarea { width: 100%; min-height: 140px; background: #020617; color: #e2e8f0; border: 1px solid var(--border); border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
+    /* ORG_REPORTS — Rapports & Synthèses */
+    .reports-shell { max-width: 1360px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; padding-bottom: 24px; }
+    .reports-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+    .reports-title { font-size: 22px; font-weight: 800; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+    .reports-subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; line-height: 1.4; }
+    .reports-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .reports-date-select {
+      background: var(--surface); border: 1px solid var(--border); color: var(--text);
+      padding: 8px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .reports-date-select:focus { outline: none; border-color: var(--primary); }
+    .reports-history-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+    .reports-history-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
+      background: var(--surface); border: 1px solid var(--border); color: var(--muted);
+      font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: all 0.15s ease;
+    }
+    .reports-history-pill:hover { border-color: var(--primary); color: var(--text); }
+    .reports-history-pill.active {
+      background: rgba(56,189,248,0.16); border-color: var(--primary); color: var(--primary);
+    }
+    .reports-exec-banner {
+      background: linear-gradient(135deg, rgba(17,24,39,0.96) 0%, rgba(30,41,59,0.78) 100%);
+      border: 1px solid rgba(56,189,248,0.35); border-radius: 16px; padding: 20px 22px;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.28); display: flex; flex-direction: column; gap: 14px;
+    }
+    .reports-exec-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .reports-exec-badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      background: rgba(56,189,248,0.14); border: 1px solid rgba(56,189,248,0.38); color: var(--primary);
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    }
+    .reports-exec-meta { font-size: 12px; color: var(--muted); }
+    .reports-exec-summary { font-size: 15px; line-height: 1.65; color: var(--text); }
+    .reports-gains-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .reports-gain-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
+      background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.35); color: #86efac;
+      font-size: 12px; font-weight: 600;
+    }
+    .reports-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+    .reports-kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 15px 16px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .reports-kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .reports-kpi-value { font-size: 28px; font-weight: 800; line-height: 1.15; color: var(--text); }
+    .reports-kpi-sub { font-size: 11px; color: var(--muted); }
+    .reports-filter-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .reports-entries-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+    .report-entry-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 18px 20px;
+      display: flex; flex-direction: column; gap: 14px; transition: border-color 0.16s ease, transform 0.16s ease;
+    }
+    .report-entry-card:hover { border-color: rgba(56,189,248,0.45); }
+    .report-entry-head { display: flex; flex-direction: column; gap: 8px; }
+    .report-entry-tags { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .report-repo-badge {
+      display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 8px;
+      background: rgba(99,102,241,0.16); border: 1px solid rgba(99,102,241,0.4); color: #c7d2fe;
+      font-size: 11px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, monospace;
+    }
+    .report-cat-badge {
+      display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 8px;
+      background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
+      font-size: 11px; font-weight: 600;
+    }
+    .report-entry-title { font-size: 16px; font-weight: 700; line-height: 1.35; color: var(--text); }
+    .report-trio { display: flex; flex-direction: column; gap: 10px; }
+    .report-block {
+      background: rgba(9,13,22,0.55); border: 1px solid var(--border); border-left: 3px solid var(--primary);
+      border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .report-block.block-what { border-left-color: #38bdf8; }
+    .report-block.block-why { border-left-color: #f59e0b; }
+    .report-block.block-gain { border-left-color: #22c55e; background: rgba(34,197,94,0.06); }
+    .report-block-label {
+      font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
+    }
+    .report-block.block-what .report-block-label { color: #7dd3fc; }
+    .report-block.block-why .report-block-label { color: #fcd34d; }
+    .report-block.block-gain .report-block-label { color: #86efac; }
+    .report-block-text { font-size: 13px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+    .report-links-row { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 4px; border-top: 1px solid rgba(38,51,73,0.7); }
+    .report-link-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 8px;
+      background: var(--surface2); border: 1px solid var(--border); color: var(--primary);
+      font-size: 12px; font-weight: 600; text-decoration: none; transition: border-color 0.14s ease, background 0.14s ease;
+    }
+    .report-link-pill:hover { border-color: var(--primary); background: rgba(56,189,248,0.14); }
+    .reports-empty-state {
+      background: var(--surface); border: 1px dashed var(--border); border-radius: 18px;
+      padding: 42px 24px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px;
+    }
+    @media (max-width: 768px) {
+      .reports-entries-grid { grid-template-columns: 1fr; }
+      .reports-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
   </style>
 </head>
 <body>
@@ -679,6 +777,7 @@
           <button class="theme-pill-btn" id="theme-btn-domo" data-screen="org-home">🏠 Domotique</button>
           <button class="theme-pill-btn" id="theme-btn-cluster" data-screen="org-life-infra">☸️ Cluster jo3</button>
           <button class="theme-pill-btn" id="theme-btn-agents" data-screen="org-agents">🤖 Agents <span id="hitl-nav-badge" style="display:none;background:#f59e0b;color:#0f172a;border-radius:999px;padding:1px 6px;font-size:11px;font-weight:800;margin-left:4px;">0</span></button>
+          <button class="theme-pill-btn" id="theme-btn-reports" data-screen="org-reports">📑 Rapports</button>
           <button class="theme-pill-btn" id="theme-btn-cockpit" data-screen="org-cockpit">🛰️ Cockpit</button>
           <button class="theme-pill-btn" id="theme-btn-hub" data-screen="org-overview">📊 Hub</button>
         </div>
@@ -730,6 +829,8 @@
             <option value="ORG_LIFE_INFRA">Vie Quotidienne & Infra</option>
             <option value="ORG_NEWS">Actualités Kusanagi</option>
             <option value="ORG_AGENTS">Rapports Agents & Upgrades</option>
+            <option value="ORG_REPORTS">Rapports & Synthèses</option>
+            <option value="ORG_RUNNERS">Runners GitHub Actions (jo3)</option>
             <option value="ORG_3D_PRINT">Impression 3D & Ender</option>
             <option value="ORG_STREAM_DECK">Stream Deck & PC</option>
             <option value="ORG_AGENDA">Org — Planning & Mails</option>

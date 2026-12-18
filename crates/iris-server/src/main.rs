@@ -61,6 +61,9 @@ async fn main() -> anyhow::Result<()> {
     let cockpit = Arc::new(iris_infrastructure::JiraPrValidatorClient::with_base_url(
         &cfg.jira_pr_validator_url,
     ));
+    let github = Arc::new(iris_infrastructure::GitHubClient::new());
+    let k8s = Arc::new(iris_infrastructure::K8sClient::new());
+    let runners_cache = Arc::new(tokio::sync::RwLock::new(None));
     let otlp = Arc::new(iris_infrastructure::OtlpExporter::from_env());
     let audit = Arc::new(iris_infrastructure::AuditLogger::from_env_or_state_dir(
         &cfg.state_file,
@@ -79,6 +82,9 @@ async fn main() -> anyhow::Result<()> {
         slack,
         amaraki,
         cockpit,
+        github,
+        k8s,
+        runners_cache,
         otlp,
         audit,
         auth,
