@@ -586,86 +586,8 @@
       .sidebar .mqtt-badge,
       .sidebar .barthes-pill { justify-content: center; padding: 6px; }
       .org-view { padding: 12px; }
-      .kpi-grid-4, .grid-2, .deck-telemetry, .week-grid, .reports-entries-grid { grid-template-columns: 1fr !important; }
-      .reports-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-      .reports-toolbar { flex-direction: column; align-items: stretch !important; }
+      .kpi-grid-4, .grid-2, .deck-telemetry, .week-grid { grid-template-columns: 1fr !important; }
       .meishi-mic-btn { width: 54px; height: 54px; bottom: 16px; right: 16px; font-size: 24px; }
-    }
-    .reports-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-    .reports-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-    .reports-select {
-      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 10px; padding: 7px 12px; font-size: 13px; font-weight: 600; cursor: pointer;
-    }
-    .reports-history-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-    .reports-history-pill {
-      display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 999px;
-      border: 1px solid var(--border); background: var(--surface2); color: var(--muted);
-      font-size: 12px; font-weight: 600; cursor: pointer; transition: all 0.15s ease;
-    }
-    .reports-history-pill:hover { border-color: var(--primary); color: var(--text); }
-    .reports-history-pill.active { background: rgba(56,189,248,0.16); border-color: var(--primary); color: #7dd3fc; }
-    .reports-exec-banner {
-      background: linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,41,59,0.78));
-      border: 1px solid rgba(56,189,248,0.35); border-left: 4px solid var(--primary);
-      border-radius: 14px; padding: 18px 20px; margin-bottom: 16px;
-      box-shadow: 0 8px 24px rgba(2,6,23,0.28);
-    }
-    .reports-exec-title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
-    .reports-exec-title { font-size: 18px; font-weight: 800; color: var(--text); margin: 0; }
-    .reports-exec-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-    .reports-exec-summary { font-size: 14px; line-height: 1.6; color: #e2e8f0; margin: 0 0 12px 0; white-space: pre-line; }
-    .reports-gains-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    .reports-gain-chip {
-      display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px;
-      background: rgba(34,197,94,0.14); border: 1px solid rgba(34,197,94,0.38);
-      color: #86efac; font-size: 12px; font-weight: 600;
-    }
-    .reports-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
-    .reports-kpi-card {
-      background: var(--surface2); border: 1px solid var(--border); border-radius: 12px;
-      padding: 14px 16px; display: flex; flex-direction: column; gap: 4px;
-    }
-    .reports-kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-    .reports-kpi-value { font-size: 26px; font-weight: 800; color: var(--text); line-height: 1.1; }
-    .reports-entries-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
-    .reports-entry-card {
-      background: rgba(15,23,42,0.88); border: 1px solid var(--border); border-radius: 14px;
-      padding: 16px; display: flex; flex-direction: column; gap: 12px;
-      transition: border-color 0.15s ease, transform 0.15s ease;
-    }
-    .reports-entry-card:hover { border-color: rgba(56,189,248,0.45); }
-    .reports-entry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-    .reports-entry-title { font-size: 15px; font-weight: 700; color: var(--text); margin: 0; line-height: 1.35; }
-    .reports-repo-badge {
-      display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
-      background: rgba(99,102,241,0.16); border: 1px solid rgba(99,102,241,0.4);
-      color: #c7d2fe; font-size: 11px; font-weight: 700; white-space: nowrap;
-    }
-    .reports-triplet { display: flex; flex-direction: column; gap: 8px; }
-    .reports-block {
-      background: rgba(9,13,22,0.65); border: 1px solid var(--border);
-      border-left: 3px solid var(--primary); border-radius: 10px; padding: 9px 12px;
-    }
-    .reports-block.why { border-left-color: #f59e0b; }
-    .reports-block.gain { border-left-color: #22c55e; background: rgba(34,197,94,0.06); }
-    .reports-block-label {
-      font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
-      color: #7dd3fc; margin-bottom: 3px;
-    }
-    .reports-block.why .reports-block-label { color: #fcd34d; }
-    .reports-block.gain .reports-block-label { color: #86efac; }
-    .reports-block-text { font-size: 13px; line-height: 1.5; color: #e2e8f0; margin: 0; white-space: pre-line; }
-    .reports-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 4px; }
-    .reports-link-pill {
-      display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 8px;
-      background: var(--surface2); border: 1px solid var(--border); color: #7dd3fc;
-      font-size: 12px; font-weight: 600; text-decoration: none;
-    }
-    .reports-link-pill:hover { border-color: var(--primary); color: #bae6fd; }
-    .reports-empty {
-      background: rgba(15,23,42,0.75); border: 1px dashed var(--border); border-radius: 16px;
-      padding: 40px 24px; text-align: center; color: var(--muted);
     }
     .openui-sandbox { contain: layout style; display: flex; flex-direction: column; gap: 10px; }
     .openui-card { background: rgba(15,23,42,0.85); border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
@@ -758,7 +680,6 @@
           <button class="theme-pill-btn" id="theme-btn-cluster" data-screen="org-life-infra">☸️ Cluster jo3</button>
           <button class="theme-pill-btn" id="theme-btn-agents" data-screen="org-agents">🤖 Agents <span id="hitl-nav-badge" style="display:none;background:#f59e0b;color:#0f172a;border-radius:999px;padding:1px 6px;font-size:11px;font-weight:800;margin-left:4px;">0</span></button>
           <button class="theme-pill-btn" id="theme-btn-cockpit" data-screen="org-cockpit">🛰️ Cockpit</button>
-          <button class="theme-pill-btn" id="theme-btn-reports" data-screen="org-reports">📑 Rapports</button>
           <button class="theme-pill-btn" id="theme-btn-hub" data-screen="org-overview">📊 Hub</button>
         </div>
         <div class="row" style="gap:10px;">
@@ -809,7 +730,6 @@
             <option value="ORG_LIFE_INFRA">Vie Quotidienne & Infra</option>
             <option value="ORG_NEWS">Actualités Kusanagi</option>
             <option value="ORG_AGENTS">Rapports Agents & Upgrades</option>
-            <option value="ORG_REPORTS">Rapports & Synthèses</option>
             <option value="ORG_3D_PRINT">Impression 3D & Ender</option>
             <option value="ORG_STREAM_DECK">Stream Deck & PC</option>
             <option value="ORG_AGENDA">Org — Planning & Mails</option>

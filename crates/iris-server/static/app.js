@@ -173,6 +173,7 @@ function connectWs() {
 }
 
 function render(snap) {
+  window._irisLastSnap = snap;
   renderHud(snap);
   renderAlert(snap.activeAlert);
   renderStage(snap);
@@ -196,8 +197,9 @@ const SCREEN_ICONS = {
   ORG_HOME: "⚡",
   ORG_LIFE_INFRA: "☸️",
   ORG_AGENTS: "🤖",
-  ORG_COCKPIT: "🛰️",
   ORG_REPORTS: "📑",
+  ORG_COCKPIT: "🛰️",
+  ORG_RUNNERS: "🏃",
   ORG_3D_PRINT: "🖨️",
   ORG_NEWS: "📰",
   ORG_AGENDA: "📅",
@@ -228,8 +230,8 @@ function screenBadge(s, snap) {
     return reports.length > 0 ? String(reports.length) : "";
   }
   if (s.type === "ORG_REPORTS") {
-    const reports = snap.orgReports || [];
-    return reports.length > 0 ? String(reports.length) : "";
+    const cnt = (snap.reports || []).length;
+    return cnt > 0 ? String(cnt) : "";
   }
   if (s.type === "ORG_NEWS") {
     const cnt = (snap.infra?.kusanagi?.news || []).length;
@@ -263,7 +265,7 @@ function renderHud(snap) {
     configMenuBtn.classList.toggle("active", activeViewMode === "CONFIG");
   }
 
-  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_COCKPIT", "ORG_REPORTS", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
+  const orgTypes = new Set(["ORG_OVERVIEW", "ORG_HOME", "ORG_LIFE_INFRA", "ORG_AGENTS", "ORG_REPORTS", "ORG_COCKPIT", "ORG_RUNNERS", "ORG_3D_PRINT", "ORG_NEWS", "ORG_AGENDA", "ORG_NOTES", "ORG_CLOCK"]);
   const groups = [
     { title: "Quotidien & Maison", items: enabledScreens.filter((s) => orgTypes.has(s.type)) },
     { title: "Observabilité & Poste", items: enabledScreens.filter((s) => !orgTypes.has(s.type)) }
@@ -637,13 +639,17 @@ function renderStage(snap) {
   if (screen.type !== "ORG_COCKPIT") {
     stopCockpitAutoRefresh();
   }
+  if (screen.type !== "ORG_RUNNERS") {
+    stopRunnersAutoRefresh();
+  }
   lastRenderedKey = null;
   if (screen.type === "ORG_OVERVIEW") renderOrgOverview(stage, snap);
   else if (screen.type === "ORG_HOME") renderOrgHome(stage, snap);
   else if (screen.type === "ORG_LIFE_INFRA") renderLifeInfra(stage, snap);
   else if (screen.type === "ORG_AGENTS") renderOrgAgents(stage, snap);
-  else if (screen.type === "ORG_COCKPIT") renderOrgCockpit(stage, snap);
   else if (screen.type === "ORG_REPORTS") renderOrgReports(stage, snap);
+  else if (screen.type === "ORG_COCKPIT") renderOrgCockpit(stage, snap);
+  else if (screen.type === "ORG_RUNNERS") renderOrgRunners(stage, snap);
   else if (screen.type === "ORG_3D_PRINT" || screen.type === "ORG3_D_PRINT") renderOrg3DPrint(stage, snap);
   else if (screen.type === "ORG_NEWS") renderOrgNews(stage, snap);
   else if (screen.type === "ORG_STREAM_DECK") renderStreamDeck(stage, snap);
@@ -659,240 +665,6 @@ let activeAgentsFilter = "ALL";
 let showTriggerAgentForm = false;
 let expandedReportIds = new Set();
 let collapsedReportIds = new Set();
-let selectedOrgReportId = null;
-let activeOrgReportPeriodFilter = "ALL";
-
-function sanitizeReportUrl(url) {
-  const raw = String(url || "").trim();
-  return /^https?:\/\//i.test(raw) ? raw : "";
-}
-
-function formatReportPeriodLabel(period) {
-  const p = String(period || "daily").toLowerCase();
-  if (p === "weekly") return "Hebdomadaire";
-  if (p === "monthly") return "Mensuel";
-  if (p === "incident") return "Incident";
-  return "Quotidien";
-}
-
-function renderOrgReports(stage, snap) {
-  const allReports = Array.isArray(snap?.orgReports) ? snap.orgReports : [];
-  const filteredReports = activeOrgReportPeriodFilter === "ALL"
-    ? allReports
-    : allReports.filter((r) => String(r.period || "daily").toLowerCase() === activeOrgReportPeriodFilter);
-
-  const selected = filteredReports.find((r) => r.id === selectedOrgReportId)
-    || filteredReports[0]
-    || allReports[0]
-    || null;
-  if (selected) {
-    selectedOrgReportId = selected.id;
-  }
-
-  const periodOptions = [
-    { key: "ALL", label: "Tous" },
-    { key: "daily", label: "Quotidiens" },
-    { key: "weekly", label: "Hebdomadaires" }
-  ];
-
-  const selectHtml = filteredReports.length > 0
-    ? `<select class="reports-select" id="reports-date-select" aria-label="Sélectionner un rapport">
-        ${filteredReports.map((r) => {
-          const isSel = selected && r.id === selected.id ? "selected" : "";
-          const label = `${r.date || "Sans date"} — ${r.title || formatReportPeriodLabel(r.period)}`;
-          return `<option value="${escapeHtml(r.id)}" ${isSel}>${escapeHtml(label)}</option>`;
-        }).join("")}
-      </select>`
-    : "";
-
-  const historyPillsHtml = filteredReports.slice(0, 10).map((r) => {
-    const activeCls = selected && r.id === selected.id ? "active" : "";
-    const entriesCount = Array.isArray(r.entries) ? r.entries.length : 0;
-    return `
-      <button class="reports-history-pill ${activeCls}" data-report-id="${escapeHtml(r.id)}">
-        <span>📅 ${escapeHtml(r.date || "—")}</span>
-        <span>· ${escapeHtml(formatReportPeriodLabel(r.period))}</span>
-        ${entriesCount > 0 ? `<span>(${entriesCount})</span>` : ""}
-      </button>
-    `;
-  }).join("");
-
-  let bodyHtml = "";
-  if (!selected) {
-    bodyHtml = `
-      <div class="reports-empty">
-        <div style="font-size:36px;margin-bottom:10px;">📑</div>
-        <h3 style="margin:0 0 8px 0;color:var(--text);">Aucun rapport enregistré</h3>
-        <p style="margin:0 auto;max-width:520px;line-height:1.5;">
-          Les synthèses quotidiennes et hebdomadaires envoyées par Amaraki via <code>POST /api/reports</code> apparaîtront ici avec leur résumé exécutif, leurs métriques et les cartes Quoi / Pourquoi / Gain.
-        </p>
-      </div>
-    `;
-  } else {
-    const m = selected.metrics || {};
-    const entries = Array.isArray(selected.entries) ? selected.entries : [];
-    const keyGains = Array.isArray(m.keyGains) ? m.keyGains : [];
-    const updatedLabel = selected.updatedAtEpochMs
-      ? new Date(selected.updatedAtEpochMs).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })
-      : "";
-
-    const gainsHtml = keyGains.length > 0
-      ? `<div class="reports-gains-row">
-          ${keyGains.map((g) => `<span class="reports-gain-chip">✨ ${escapeHtml(g)}</span>`).join("")}
-        </div>`
-      : "";
-
-    const entriesHtml = entries.length > 0
-      ? `<div class="reports-entries-grid">
-          ${entries.map((e) => {
-            const links = (Array.isArray(e.links) ? e.links : [])
-              .map((lnk) => {
-                const href = sanitizeReportUrl(lnk?.url);
-                if (!href) return "";
-                const label = lnk?.label || "Lien";
-                return `<a class="reports-link-pill" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">🔗 ${escapeHtml(label)} ↗</a>`;
-              })
-              .filter(Boolean)
-              .join("");
-
-            return `
-              <article class="reports-entry-card">
-                <div class="reports-entry-head">
-                  <h3 class="reports-entry-title">${escapeHtml(e.title || "Réalisation")}</h3>
-                  ${e.repo ? `<span class="reports-repo-badge">${escapeHtml(e.repo)}</span>` : ""}
-                </div>
-                <div class="reports-triplet">
-                  ${e.what ? `
-                    <div class="reports-block">
-                      <div class="reports-block-label">Ce qui a été fait</div>
-                      <p class="reports-block-text">${escapeHtml(e.what)}</p>
-                    </div>
-                  ` : ""}
-                  ${e.why ? `
-                    <div class="reports-block why">
-                      <div class="reports-block-label">Pourquoi</div>
-                      <p class="reports-block-text">${escapeHtml(e.why)}</p>
-                    </div>
-                  ` : ""}
-                  ${e.gain ? `
-                    <div class="reports-block gain">
-                      <div class="reports-block-label">Gain apporté</div>
-                      <p class="reports-block-text">${escapeHtml(e.gain)}</p>
-                    </div>
-                  ` : ""}
-                </div>
-                ${links ? `<div class="reports-links">${links}</div>` : ""}
-              </article>
-            `;
-          }).join("")}
-        </div>`
-      : `<div class="reports-empty" style="padding:24px;">Aucune entrée détaillée pour ce rapport.</div>`;
-
-    bodyHtml = `
-      <section class="reports-exec-banner">
-        <div class="reports-exec-title-row">
-          <h2 class="reports-exec-title">${escapeHtml(selected.title || `Synthèse du ${selected.date || "jour"}`)}</h2>
-          <div class="reports-exec-meta">
-            <span class="cockpit-pill info">📅 ${escapeHtml(selected.date || "—")}</span>
-            <span class="cockpit-pill">${escapeHtml(formatReportPeriodLabel(selected.period))}</span>
-            ${selected.author ? `<span>✍️ ${escapeHtml(selected.author)}</span>` : ""}
-            ${updatedLabel ? `<span>🕒 ${escapeHtml(updatedLabel)}</span>` : ""}
-          </div>
-        </div>
-        ${selected.executiveSummary ? `<p class="reports-exec-summary">${escapeHtml(selected.executiveSummary)}</p>` : ""}
-        ${gainsHtml}
-      </section>
-
-      <section class="reports-kpi-grid">
-        <div class="reports-kpi-card">
-          <span class="reports-kpi-label">Dépôts actifs</span>
-          <span class="reports-kpi-value">${Number(m.activeRepos || 0)}</span>
-        </div>
-        <div class="reports-kpi-card">
-          <span class="reports-kpi-label">PRs mergées</span>
-          <span class="reports-kpi-value" style="color:#86efac;">${Number(m.prsMerged || 0)}</span>
-        </div>
-        <div class="reports-kpi-card">
-          <span class="reports-kpi-label">Issues résolues</span>
-          <span class="reports-kpi-value" style="color:#7dd3fc;">${Number(m.issuesResolved || 0)}</span>
-        </div>
-        <div class="reports-kpi-card">
-          <span class="reports-kpi-label">Réalisations</span>
-          <span class="reports-kpi-value">${entries.length}</span>
-        </div>
-      </section>
-
-      ${entriesHtml}
-    `;
-  }
-
-  stage.innerHTML = `
-    <div class="org-view">
-      <div class="reports-toolbar">
-        <div>
-          <h1 style="margin:0;font-size:22px;font-weight:800;">📑 Rapports &amp; Synthèses</h1>
-          <div style="font-size:13px;color:var(--muted);margin-top:2px;">
-            Historique structuré des livraisons, décisions et gains mesurés (${allReports.length} rapport${allReports.length > 1 ? "s" : ""})
-          </div>
-        </div>
-        <div class="reports-controls">
-          ${periodOptions.map((opt) => `
-            <button class="btn ${activeOrgReportPeriodFilter === opt.key ? "primary" : ""}" data-report-period="${opt.key}">
-              ${escapeHtml(opt.label)}
-            </button>
-          `).join("")}
-          ${selectHtml}
-          <button class="btn" id="btn-reports-refresh">↻ Actualiser</button>
-        </div>
-      </div>
-      ${historyPillsHtml ? `<div class="reports-history-strip">${historyPillsHtml}</div>` : ""}
-      ${bodyHtml}
-    </div>
-  `;
-
-  const dateSelect = document.getElementById("reports-date-select");
-  if (dateSelect) {
-    dateSelect.addEventListener("change", () => {
-      selectedOrgReportId = dateSelect.value;
-      renderOrgReports(stage, currentSnapshot || snap);
-    });
-  }
-
-  stage.querySelectorAll("[data-report-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectedOrgReportId = btn.getAttribute("data-report-id");
-      renderOrgReports(stage, currentSnapshot || snap);
-    });
-  });
-
-  stage.querySelectorAll("[data-report-period]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activeOrgReportPeriodFilter = btn.getAttribute("data-report-period") || "ALL";
-      renderOrgReports(stage, currentSnapshot || snap);
-    });
-  });
-
-  const btnRefresh = document.getElementById("btn-reports-refresh");
-  if (btnRefresh) {
-    btnRefresh.addEventListener("click", async () => {
-      btnRefresh.disabled = true;
-      try {
-        const res = await fetch("/api/reports");
-        if (res.ok) {
-          const fresh = await res.json();
-          if (currentSnapshot) {
-            currentSnapshot.orgReports = fresh;
-          }
-          renderOrgReports(stage, currentSnapshot || { ...snap, orgReports: fresh });
-        }
-      } catch (err) {
-        console.warn("Reports refresh failed", err);
-      } finally {
-        btnRefresh.disabled = false;
-      }
-    });
-  }
-}
 let agentTriggerStatusMsg = "";
 
 const UPGRADE_AGENTS = new Set(["antigravity-pr-updater", "gitops-upgrader", "github-pr-manager"]);
@@ -948,6 +720,52 @@ function renderRecentAgentReportsCard(snap, btnId, hideIfEmpty) {
             </div>
           `;
         }).join("") : "<span style='color:var(--muted)'>Aucun rapport d'agent synchronisé pour le moment.</span>"}
+      </div>
+    </div>
+  `;
+}
+
+window._irisMoshiSourceFilter = window._irisMoshiSourceFilter || "mobile";
+
+function toggleMoshiIssueFilter(nextFilter) {
+  window._irisMoshiSourceFilter = nextFilter;
+  if (window._irisLastSnap) render(window._irisLastSnap);
+}
+
+function renderMoshiIssuesCard(snap) {
+  const allIssues = snap.moshiIssues || [];
+  const filter = window._irisMoshiSourceFilter || "mobile";
+  const issues = filter === "all"
+    ? allIssues
+    : allIssues.filter((i) => (i.source || "mobile").toLowerCase() === filter);
+  const mobileCount = allIssues.filter((i) => (i.source || "mobile").toLowerCase() === "mobile").length;
+  return `
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <h3>📱 Demandes Moshi (${issues.length}/${allIssues.length})</h3>
+        <div class="row" style="gap:6px;">
+          <button class="btn ${filter === "mobile" ? "primary" : ""}" onclick="toggleMoshiIssueFilter('mobile')" style="padding:4px 10px;font-size:12px;">Mobile (${mobileCount})</button>
+          <button class="btn ${filter === "all" ? "primary" : ""}" onclick="toggleMoshiIssueFilter('all')" style="padding:4px 10px;font-size:12px;">Toutes (${allIssues.length})</button>
+        </div>
+      </div>
+      <div style="margin-top:8px;">
+        ${issues.length ? issues.slice(0, 8).map((iss) => {
+          const ts = formatShortNewsDate(iss.createdAt);
+          const isMob = (iss.source || "mobile").toLowerCase() === "mobile";
+          const link = iss.htmlUrl ? `<a href="${escapeHtml(iss.htmlUrl)}" target="_blank" rel="noopener" style="color:var(--primary);text-decoration:none;">${escapeHtml(iss.repo)}#${escapeHtml(String(iss.number || ""))}</a>` : escapeHtml(iss.repo);
+          return `
+            <div style="padding:7px 0;border-bottom:1px solid var(--border);font-size:13px;">
+              <div class="row" style="justify-content:space-between;gap:8px;">
+                <div class="row" style="gap:6px;flex-wrap:wrap;">
+                  <span class="badge" style="${isMob ? "background:rgba(16,185,129,0.18);color:#34d399;border-color:rgba(16,185,129,0.4);" : ""}">${isMob ? "📱 mobile" : "🖥️ desktop"}</span>
+                  <strong>${link}</strong>
+                </div>
+                <span style="color:var(--muted);font-size:11px;">${escapeHtml(ts || "—")}</span>
+              </div>
+              <div style="margin-top:4px;font-size:12px;">${escapeHtml(iss.title || "")}</div>
+            </div>
+          `;
+        }).join("") : "<span style='color:var(--muted)'>Aucune issue Moshi enregistrée pour ce filtre.</span>"}
       </div>
     </div>
   `;
@@ -1406,6 +1224,274 @@ function renderOrgAgents(stage, snap) {
   });
 }
 
+let selectedActivityReportId = null;
+let selectedReportRepoFilter = "ALL";
+let reportsRefreshInFlight = false;
+
+function safeExternalUrl(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function formatReportDateFr(dateStr) {
+  if (!dateStr) return "Date inconnue";
+  const parsed = new Date(`${dateStr}T12:00:00`);
+  if (Number.isNaN(parsed.getTime())) return dateStr;
+  return new Intl.DateTimeFormat("fr-FR", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric"
+  }).format(parsed);
+}
+
+function reportPeriodLabel(period) {
+  const p = (period || "daily").toLowerCase();
+  if (p === "daily") return "Quotidien";
+  if (p === "weekly") return "Hebdomadaire";
+  if (p === "monthly") return "Mensuel";
+  return period || "Synthèse";
+}
+
+function reportLinkIcon(kind) {
+  const k = (kind || "").toLowerCase();
+  if (k === "pr") return "🔀";
+  if (k === "issue") return "🎯";
+  if (k === "commit") return "📝";
+  return "🔗";
+}
+
+function renderOrgReports(stage, snap) {
+  const reports = Array.isArray(snap.reports) ? snap.reports : [];
+  if (reports.length > 0 && (!selectedActivityReportId || !reports.some((r) => r.id === selectedActivityReportId))) {
+    selectedActivityReportId = reports[0].id;
+    selectedReportRepoFilter = "ALL";
+  }
+
+  const activeReport = reports.find((r) => r.id === selectedActivityReportId) || reports[0] || null;
+  const entries = activeReport && Array.isArray(activeReport.entries) ? activeReport.entries : [];
+  const availableRepos = Array.from(new Set(entries.map((e) => (e.repo || "").trim()).filter(Boolean))).sort();
+  if (selectedReportRepoFilter !== "ALL" && !availableRepos.includes(selectedReportRepoFilter)) {
+    selectedReportRepoFilter = "ALL";
+  }
+  const filteredEntries = selectedReportRepoFilter === "ALL"
+    ? entries
+    : entries.filter((e) => (e.repo || "").trim() === selectedReportRepoFilter);
+
+  const metrics = (activeReport && activeReport.metrics) || {};
+  const keyGains = Array.isArray(metrics.keyGains) ? metrics.keyGains : [];
+
+  stage.innerHTML = `
+    <div class="org-view">
+      <div class="reports-shell">
+        <div class="reports-header">
+          <div>
+            <div class="reports-title">📑 Rapports &amp; Synthèses</div>
+            <div class="reports-subtitle">Synthèses exécutives quotidiennes et bilans structurés Quoi / Pourquoi / Gain persistés par Amaraki</div>
+          </div>
+          <div class="reports-controls">
+            ${reports.length > 0 ? `
+              <select id="reports-date-select" class="reports-date-select" aria-label="Sélectionner un rapport">
+                ${reports.map((r) => `
+                  <option value="${escapeHtml(r.id)}" ${activeReport && r.id === activeReport.id ? "selected" : ""}>
+                    ${escapeHtml(r.date)} · ${escapeHtml(reportPeriodLabel(r.period))}${r.title ? ` — ${escapeHtml(r.title)}` : ""}
+                  </option>
+                `).join("")}
+              </select>
+            ` : ""}
+            <button class="btn" id="btn-reports-refresh" ${reportsRefreshInFlight ? "disabled" : ""}>
+              ${reportsRefreshInFlight ? "⏳ Chargement…" : "↻ Actualiser"}
+            </button>
+          </div>
+        </div>
+
+        ${reports.length > 1 ? `
+          <div class="reports-history-strip" aria-label="Historique des rapports">
+            ${reports.slice(0, 14).map((r) => `
+              <button class="reports-history-pill ${activeReport && r.id === activeReport.id ? "active" : ""}" data-report-id="${escapeHtml(r.id)}">
+                <span>📅 ${escapeHtml(r.date)}</span>
+                <span style="opacity:0.75;">· ${escapeHtml(reportPeriodLabel(r.period))}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+
+        ${!activeReport ? `
+          <div class="reports-empty-state">
+            <div style="font-size:40px;line-height:1;">📑</div>
+            <h3 style="font-size:18px;">Aucun rapport publié pour le moment</h3>
+            <p style="color:var(--muted);font-size:13px;max-width:520px;line-height:1.5;">
+              Les synthèses quotidiennes d'activité (métriques, dépôts actifs, et cartes Ce qui a été fait / Pourquoi / Gain) apparaîtront ici dès leur publication via <code>POST /api/reports</code>.
+            </p>
+          </div>
+        ` : `
+          <section class="reports-exec-banner">
+            <div class="reports-exec-top">
+              <div class="row" style="gap:8px;">
+                <span class="reports-exec-badge">✨ Synthèse exécutive · ${escapeHtml(reportPeriodLabel(activeReport.period))}</span>
+                ${activeReport.author ? `<span class="report-cat-badge">🤖 ${escapeHtml(activeReport.author)}</span>` : ""}
+              </div>
+              <div class="reports-exec-meta">
+                ${escapeHtml(formatReportDateFr(activeReport.date))}
+                ${activeReport.updatedAt ? ` · Mis à jour ${escapeHtml(new Date(activeReport.updatedAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" }))}` : ""}
+              </div>
+            </div>
+            ${activeReport.title ? `<h2 style="font-size:20px;font-weight:800;line-height:1.25;">${escapeHtml(activeReport.title)}</h2>` : ""}
+            <div class="reports-exec-summary">
+              ${escapeHtml(activeReport.executiveSummary || "Aucune synthèse exécutive renseignée pour cette période.")}
+            </div>
+            ${keyGains.length > 0 ? `
+              <div class="reports-gains-row">
+                ${keyGains.map((g) => `<span class="reports-gain-chip">✅ ${escapeHtml(g)}</span>`).join("")}
+              </div>
+            ` : ""}
+          </section>
+
+          <section class="reports-kpi-grid" aria-label="Métriques clés">
+            <div class="reports-kpi-card">
+              <div class="reports-kpi-label">Dépôts actifs</div>
+              <div class="reports-kpi-value" style="color:var(--primary);">${escapeHtml(String(metrics.activeRepos ?? availableRepos.length))}</div>
+              <div class="reports-kpi-sub">Dépôts touchés sur la période</div>
+            </div>
+            <div class="reports-kpi-card">
+              <div class="reports-kpi-label">PRs mergées</div>
+              <div class="reports-kpi-value" style="color:var(--ok);">${escapeHtml(String(metrics.prsMerged ?? 0))}</div>
+              <div class="reports-kpi-sub">Pull requests intégrées</div>
+            </div>
+            <div class="reports-kpi-card">
+              <div class="reports-kpi-label">Issues résolues</div>
+              <div class="reports-kpi-value" style="color:#a855f7;">${escapeHtml(String(metrics.issuesResolved ?? 0))}</div>
+              <div class="reports-kpi-sub">Tickets &amp; correctifs livrés</div>
+            </div>
+            <div class="reports-kpi-card">
+              <div class="reports-kpi-label">${metrics.commitsCount != null ? "Commits" : "Gains clés"}</div>
+              <div class="reports-kpi-value" style="color:var(--warn);">${escapeHtml(String(metrics.commitsCount != null ? metrics.commitsCount : keyGains.length))}</div>
+              <div class="reports-kpi-sub">${metrics.commitsCount != null ? "Modifications enregistrées" : `${entries.length} entrée(s) détaillée(s)`}</div>
+            </div>
+          </section>
+
+          <section class="reports-filter-row">
+            <div style="font-size:14px;font-weight:700;">
+              Détail par dépôt &amp; thème <span style="color:var(--muted);font-weight:500;">(${filteredEntries.length})</span>
+            </div>
+            ${availableRepos.length > 0 ? `
+              <div class="pills">
+                <button class="pill ${selectedReportRepoFilter === "ALL" ? "active" : ""}" data-repo-filter="ALL">Tous (${entries.length})</button>
+                ${availableRepos.map((repo) => `
+                  <button class="pill ${selectedReportRepoFilter === repo ? "active" : ""}" data-repo-filter="${escapeHtml(repo)}">${escapeHtml(repo)}</button>
+                `).join("")}
+              </div>
+            ` : ""}
+          </section>
+
+          ${filteredEntries.length === 0 ? `
+            <div class="reports-empty-state" style="padding:28px 20px;">
+              <div style="color:var(--muted);font-size:13px;">Aucune entrée détaillée pour ce filtre.</div>
+            </div>
+          ` : `
+            <section class="reports-entries-grid">
+              ${filteredEntries.map((entry) => {
+                const links = Array.isArray(entry.links) ? entry.links : [];
+                const safeLinks = links
+                  .map((lnk) => ({ ...lnk, safeUrl: safeExternalUrl(lnk.url) }))
+                  .filter((lnk) => lnk.safeUrl);
+                return `
+                  <article class="report-entry-card">
+                    <div class="report-entry-head">
+                      <div class="report-entry-tags">
+                        ${entry.repo ? `<span class="report-repo-badge">📦 ${escapeHtml(entry.repo)}</span>` : ""}
+                        ${entry.category ? `<span class="report-cat-badge">${escapeHtml(entry.category)}</span>` : ""}
+                      </div>
+                      <h3 class="report-entry-title">${escapeHtml(entry.title || "Sans titre")}</h3>
+                    </div>
+
+                    <div class="report-trio">
+                      <div class="report-block block-what">
+                        <div class="report-block-label">🔧 Ce qui a été fait</div>
+                        <div class="report-block-text">${escapeHtml(entry.what || "—")}</div>
+                      </div>
+                      <div class="report-block block-why">
+                        <div class="report-block-label">🎯 Pourquoi</div>
+                        <div class="report-block-text">${escapeHtml(entry.why || "—")}</div>
+                      </div>
+                      <div class="report-block block-gain">
+                        <div class="report-block-label">🚀 Le gain apporté</div>
+                        <div class="report-block-text">${escapeHtml(entry.gain || "—")}</div>
+                      </div>
+                    </div>
+
+                    ${safeLinks.length > 0 ? `
+                      <div class="report-links-row">
+                        ${safeLinks.map((lnk) => `
+                          <a class="report-link-pill" href="${escapeHtml(lnk.safeUrl)}" target="_blank" rel="noopener noreferrer">
+                            <span>${reportLinkIcon(lnk.kind)}</span>
+                            <span>${escapeHtml(lnk.label || lnk.safeUrl)}</span>
+                          </a>
+                        `).join("")}
+                      </div>
+                    ` : ""}
+                  </article>
+                `;
+              }).join("")}
+            </section>
+          `}
+        `}
+      </div>
+    </div>
+  `;
+
+  const selectEl = document.getElementById("reports-date-select");
+  if (selectEl) {
+    selectEl.onchange = () => {
+      selectedActivityReportId = selectEl.value;
+      selectedReportRepoFilter = "ALL";
+      renderOrgReports(stage, currentSnapshot || snap);
+    };
+  }
+
+  document.querySelectorAll(".reports-history-pill").forEach((btn) => {
+    btn.onclick = () => {
+      selectedActivityReportId = btn.dataset.reportId;
+      selectedReportRepoFilter = "ALL";
+      renderOrgReports(stage, currentSnapshot || snap);
+    };
+  });
+
+  document.querySelectorAll("[data-repo-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      selectedReportRepoFilter = btn.dataset.repoFilter || "ALL";
+      renderOrgReports(stage, currentSnapshot || snap);
+    };
+  });
+
+  const refreshBtn = document.getElementById("btn-reports-refresh");
+  if (refreshBtn) {
+    refreshBtn.onclick = async () => {
+      if (reportsRefreshInFlight) return;
+      reportsRefreshInFlight = true;
+      renderOrgReports(stage, currentSnapshot || snap);
+      try {
+        const res = await fetch("/api/reports");
+        if (res.ok) {
+          const fresh = await res.json();
+          if (currentSnapshot) {
+            currentSnapshot.reports = fresh;
+          } else {
+            snap.reports = fresh;
+          }
+        }
+      } catch (err) {
+        console.error("Failed to refresh reports:", err);
+      } finally {
+        reportsRefreshInFlight = false;
+        renderOrgReports(stage, currentSnapshot || snap);
+      }
+    };
+  }
+}
+
 let cockpitOverviewState = null;
 let cockpitOverviewLoading = false;
 let cockpitOverviewLastFetchedMs = 0;
@@ -1490,6 +1576,341 @@ async function fetchCockpitOverview(stage, { force = false } = {}) {
       renderOrgCockpit(stage, currentSnapshot, { skipFetch: true });
     }
   }
+}
+
+let runnersOverviewState = null;
+let runnersOverviewLoading = false;
+let runnersOverviewLastFetchedMs = 0;
+let runnersRefreshTimer = null;
+let activeRunnersFilter = "ALL";
+let expandedRunnerIds = new Set();
+let runnerLogsCache = new Map();
+
+function stopRunnersAutoRefresh() {
+  if (runnersRefreshTimer) {
+    clearInterval(runnersRefreshTimer);
+    runnersRefreshTimer = null;
+  }
+}
+
+function startRunnersAutoRefresh(stage) {
+  stopRunnersAutoRefresh();
+  runnersRefreshTimer = setInterval(() => {
+    const activeType = currentSnapshot?.displayedScreen?.type;
+    if (activeViewMode === "SCREEN" && activeType === "ORG_RUNNERS") {
+      fetchRunnersOverview(stage, { force: true });
+    } else {
+      stopRunnersAutoRefresh();
+    }
+  }, 30000);
+}
+
+async function fetchRunnersOverview(stage, { force = false } = {}) {
+  if (runnersOverviewLoading) return;
+  if (!force && runnersOverviewState && Date.now() - runnersOverviewLastFetchedMs < 15000) {
+    return;
+  }
+  runnersOverviewLoading = true;
+  try {
+    const url = force ? "/api/runners?force=true" : "/api/runners";
+    const res = await fetch(url);
+    if (res.ok) {
+      runnersOverviewState = await res.json();
+      runnersOverviewLastFetchedMs = Date.now();
+    }
+  } catch (err) {
+    console.warn("Runners overview fetch failed:", err);
+  } finally {
+    runnersOverviewLoading = false;
+    const activeType = currentSnapshot?.displayedScreen?.type;
+    if (activeViewMode === "SCREEN" && activeType === "ORG_RUNNERS") {
+      renderOrgRunners(stage, currentSnapshot, { skipFetch: true });
+    }
+  }
+}
+
+async function fetchRunnerJobLogs(stage, repo, jobId) {
+  const key = `${repo}#${jobId}`;
+  runnerLogsCache.set(key, { loading: true });
+  renderOrgRunners(stage, currentSnapshot, { skipFetch: true });
+  try {
+    const res = await fetch(`/api/runners/logs?repo=${encodeURIComponent(repo)}&job_id=${encodeURIComponent(jobId)}`);
+    if (res.ok) {
+      const data = await res.json();
+      runnerLogsCache.set(key, { loading: false, data });
+    } else {
+      runnerLogsCache.set(key, { loading: false, data: { available: false, error: `HTTP ${res.status}` } });
+    }
+  } catch (err) {
+    runnerLogsCache.set(key, { loading: false, data: { available: false, error: String(err) } });
+  }
+  const activeType = currentSnapshot?.displayedScreen?.type;
+  if (activeViewMode === "SCREEN" && activeType === "ORG_RUNNERS") {
+    renderOrgRunners(stage, currentSnapshot, { skipFetch: true });
+  }
+}
+
+function renderOrgRunners(stage, snap, opts = {}) {
+  startRunnersAutoRefresh(stage);
+  if (!opts.skipFetch && (!runnersOverviewState || Date.now() - runnersOverviewLastFetchedMs >= 30000)) {
+    fetchRunnersOverview(stage);
+  }
+
+  const data = runnersOverviewState;
+  const runs = data?.runs || [];
+  const wfMetrics = data?.workflowMetrics || [];
+  const optimizations = data?.optimizations || [];
+  const arcPods = data?.arcPods || [];
+
+  const totalRuns = data?.totalRuns || 0;
+  const successCount = data?.successCount || 0;
+  const failureCount = data?.failureCount || 0;
+  const completedCount = successCount + failureCount;
+  const successRate = completedCount > 0 ? Math.round((successCount * 100) / completedCount) : 100;
+  const upgradeBotCount = data?.upgradeBotCount || 0;
+  const upgradePct = totalRuns > 0 ? Math.round((upgradeBotCount * 100) / totalRuns) : 0;
+
+  const filters = [
+    { key: "ALL", label: `Tous (${totalRuns})` },
+    { key: "JO3_ARC", label: `🏃 Runners jo3 (${data?.selfHostedCount || 0})` },
+    { key: "UPGRADES", label: `🤖 Upgrades / Bots (${upgradeBotCount})` },
+    { key: "FAILURES", label: `❌ Échecs (${failureCount})` },
+    { key: "ACTIVE", label: `🔄 En cours (${(data?.runningCount || 0) + (data?.queuedCount || 0)})` }
+  ];
+
+  const filteredRuns = runs.filter((r) => {
+    if (activeRunnersFilter === "JO3_ARC") return r.isSelfHostedJo3;
+    if (activeRunnersFilter === "UPGRADES") return r.isUpgradeOrBot;
+    if (activeRunnersFilter === "FAILURES") return r.conclusion === "failure";
+    if (activeRunnersFilter === "ACTIVE") return r.status === "in_progress" || r.status === "queued";
+    return true;
+  });
+
+  stage.innerHTML = `
+    <div class="org-view">
+      <div class="row" style="justify-content:space-between;margin-bottom:16px;">
+        <div>
+          <h2>🏃 Runners GitHub Actions (jo3 / ARC)</h2>
+          <div style="color:var(--muted);font-size:13px;">
+            Temps d'exécution vs cold-start, agent déclencheur, résumé des logs & optimisation batch/bypass${data?.fetchedAt ? ` • Maj ${escapeHtml(formatShortNewsDate(data.fetchedAt) || "")}` : ""}
+          </div>
+        </div>
+        <div class="row" style="gap:8px;">
+          <span style="font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);color:${data?.tokenConfigured ? "#86efac" : "#fcd34d"};">
+            ${data?.tokenConfigured ? "🔑 GITHUB_TOKEN actif" : "🔓 Mode public (rate-limit 60/h)"}
+          </span>
+          <button class="btn" id="btn-runners-refresh">${runnersOverviewLoading ? "⏳ Chargement…" : "↻ Actualiser"}</button>
+        </div>
+      </div>
+
+      ${data?.error ? `
+        <div class="card" style="margin-bottom:14px;border-left:4px solid var(--warn);padding:10px 14px;background:rgba(245,158,11,0.10);">
+          <div style="font-size:12px;color:#fcd34d;">⚠️ Avertissement API GitHub : ${escapeHtml(data.error)}</div>
+        </div>
+      ` : ""}
+
+      <div class="kpi-grid-4">
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Runs analysés</span><span>⚙️</span></div>
+          <div class="kpi-value">${data ? totalRuns : "—"}</div>
+          <div class="kpi-sub">🔄 ${data?.runningCount || 0} en cours • 🕒 ${data?.queuedCount || 0} en file • ${(data?.reposChecked || []).length} dépôts</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Taux de succès</span><span>✅</span></div>
+          <div class="kpi-value" style="color:${failureCount > 0 ? "#fbbf24" : "#4ade80"};">${data ? `${successRate}%` : "—"}</div>
+          <div class="kpi-sub">✅ ${successCount} OK • ❌ ${failureCount} échecs</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Temps moyen (Queue / Exec)</span><span>⏱️</span></div>
+          <div class="kpi-value">${data ? `${data.avgQueueSeconds}s / ${data.avgExecSeconds}s` : "—"}</div>
+          <div class="kpi-sub">∑ ${data?.totalExecMinutes || 0} min runner cumulées</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label"><span>Upgrades & Bots</span><span>🤖</span></div>
+          <div class="kpi-value">${data ? `${upgradePct}%` : "—"}</div>
+          <div class="kpi-sub">${upgradeBotCount} runs bots/deps • ${data?.selfHostedCount || 0} sur ARC jo3</div>
+        </div>
+      </div>
+
+      ${arcPods.length ? `
+        <div class="card" style="margin-top:14px;">
+          <h3 style="margin-bottom:8px;">☸️ Pods ARC actifs (namespace arc-runners)</h3>
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            ${arcPods.map((p) => `
+              <span style="font-size:12px;padding:4px 10px;border-radius:8px;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.35);">
+                ${p.ready ? "🟢" : "🟡"} <strong>${escapeHtml(p.scaleSet)}</strong> (${escapeHtml(p.name)}) • ${escapeHtml(p.phase)}${p.nodeName ? ` @ ${escapeHtml(p.nodeName)}` : ""}
+              </span>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${optimizations.length ? `
+        <div class="card" style="margin-top:16px;border-color:rgba(56,189,248,0.35);">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <h3>💡 Recommandations DevOps — Optimisations, Bypass & Batching</h3>
+            <span style="font-size:12px;color:var(--muted);">Basé sur les métriques réelles jo3</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+            ${optimizations.map((opt) => {
+              const border = opt.severity === "crit" ? "#ef4444" : opt.severity === "warn" ? "#f59e0b" : "#38bdf8";
+              return `
+                <div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.55);border-left:4px solid ${border};">
+                  <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                    <span style="font-size:11px;font-weight:700;text-transform:uppercase;color:${border};">${escapeHtml(opt.category)}</span>
+                    <span style="font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(34,197,94,0.15);color:#86efac;">${escapeHtml(opt.estimatedSavings)}</span>
+                  </div>
+                  <div style="font-weight:600;font-size:13px;margin-bottom:4px;">${escapeHtml(opt.title)}</div>
+                  <div style="font-size:12px;color:var(--muted);line-height:1.4;">${escapeHtml(opt.detail)}</div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      ${wfMetrics.length ? `
+        <div class="card" style="margin-top:16px;">
+          <h3 style="margin-bottom:10px;">📊 Coût par Workflow & Candidats au mode Batch</h3>
+          <div style="overflow-x:auto;">
+            <table style="width:100%;border-collapse:collapse;font-size:12px;">
+              <thead>
+                <tr style="text-align:left;color:var(--muted);border-bottom:1px solid var(--border);">
+                  <th style="padding:6px 8px;">Dépôt / Workflow</th>
+                  <th style="padding:6px 8px;">Runs</th>
+                  <th style="padding:6px 8px;">Succès / Échec</th>
+                  <th style="padding:6px 8px;">Queue moy.</th>
+                  <th style="padding:6px 8px;">Exec moy.</th>
+                  <th style="padding:6px 8px;">Upgrades/Bots</th>
+                  <th style="padding:6px 8px;">Action DevOps</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${wfMetrics.map((w) => `
+                  <tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                    <td style="padding:7px 8px;"><strong>${escapeHtml(w.repo)}</strong> / ${escapeHtml(w.workflowName)}</td>
+                    <td style="padding:7px 8px;">${w.totalRuns}</td>
+                    <td style="padding:7px 8px;">✅ ${w.successCount} ${w.failureCount > 0 ? `/ ❌ <strong style="color:#f87171;">${w.failureCount}</strong>` : ""}</td>
+                    <td style="padding:7px 8px;color:${w.avgQueueSeconds >= 30 ? "#fbbf24" : "inherit"};">${w.avgQueueSeconds}s</td>
+                    <td style="padding:7px 8px;">${w.avgExecSeconds}s</td>
+                    <td style="padding:7px 8px;">${w.upgradeBotRuns}</td>
+                    <td style="padding:7px 8px;">
+                      <span style="padding:2px 8px;border-radius:999px;font-size:11px;background:${w.batchCandidate ? "rgba(245,158,11,0.18)" : "rgba(34,197,94,0.12)"};color:${w.batchCandidate ? "#fcd34d" : "#86efac"};">
+                        ${w.batchCandidate ? "📦 Batch/Bypass : " : ""}${escapeHtml(w.recommendation)}
+                      </span>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="card" style="margin-top:16px;">
+        <div class="row" style="justify-content:space-between;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+          <h3>📜 Exécutions récentes & Résumé des Logs (${filteredRuns.length})</h3>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            ${filters.map((f) => `
+              <button class="btn ${activeRunnersFilter === f.key ? "primary" : ""}" data-runners-filter="${f.key}" style="padding:4px 10px;font-size:12px;">${escapeHtml(f.label)}</button>
+            `).join("")}
+          </div>
+        </div>
+
+        ${!data ? `<div style="color:var(--muted);font-size:13px;">Chargement des exécutions GitHub Actions…</div>` :
+          !filteredRuns.length ? `<div style="color:var(--muted);font-size:13px;">Aucune exécution pour ce filtre.</div>` : `
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${filteredRuns.map((r) => {
+              const isExpanded = expandedRunnerIds.has(r.id);
+              const badgeColor = r.conclusion === "success" ? "#22c55e" : r.conclusion === "failure" ? "#ef4444" : r.status === "in_progress" ? "#38bdf8" : "#f59e0b";
+              const runHref = safeCockpitUrl(r.htmlUrl);
+              return `
+                <div style="padding:10px 12px;border-radius:10px;background:rgba(15,23,42,0.55);border:1px solid var(--border);border-left:4px solid ${badgeColor};">
+                  <div class="row" style="justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+                    <div style="flex:1;min-width:240px;">
+                      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                        <span style="font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(148,163,184,0.16);">${escapeHtml(r.repo)}</span>
+                        <strong style="font-size:13px;">${escapeHtml(r.workflowName)}</strong>
+                        ${r.isSelfHostedJo3 ? `<span style="font-size:11px;padding:2px 7px;border-radius:999px;background:rgba(56,189,248,0.16);color:#7dd3fc;">🏃 jo3 ARC</span>` : ""}
+                        <span style="font-size:11px;padding:2px 7px;border-radius:999px;background:${r.isUpgradeOrBot ? "rgba(168,85,247,0.18)" : "rgba(148,163,184,0.14)"};color:${r.isUpgradeOrBot ? "#d8b4fe" : "var(--muted)"};">
+                          🤖 ${escapeHtml(r.resolvedAgent)} (${escapeHtml(r.event)})
+                        </span>
+                      </div>
+                      <div style="font-size:12px;color:var(--text);margin-bottom:4px;">${escapeHtml(r.displayTitle || r.headBranch)}</div>
+                      <div style="font-size:12px;color:var(--muted);">${escapeHtml(r.logSummary)}</div>
+                    </div>
+                    <div style="text-align:right;font-size:12px;">
+                      <div>⏱️ Queue: <strong>${r.queueSeconds ?? "—"}s</strong> • Exec: <strong>${r.execSeconds ?? "—"}s</strong></div>
+                      <div style="color:var(--muted);font-size:11px;margin-top:2px;">${r.runnerNames?.length ? escapeHtml(r.runnerNames.join(", ")) : "runner en attente"}</div>
+                      <div class="row" style="justify-content:flex-end;gap:6px;margin-top:6px;">
+                        <button class="btn btn-toggle-runner-detail" data-run-id="${r.id}" style="padding:3px 8px;font-size:11px;">${isExpanded ? "▾ Masquer étapes" : "▸ Étapes & Logs"}</button>
+                        ${runHref ? `<a class="btn" href="${escapeHtml(runHref)}" target="_blank" rel="noopener noreferrer" style="padding:3px 8px;font-size:11px;text-decoration:none;">GitHub ↗</a>` : ""}
+                      </div>
+                    </div>
+                  </div>
+
+                  ${isExpanded ? `
+                    <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;">
+                      ${(r.jobs || []).map((j) => {
+                        const logKey = `${r.nameWithOwner}#${j.id}`;
+                        const cachedLog = runnerLogsCache.get(logKey);
+                        return `
+                          <div style="margin-bottom:8px;">
+                            <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+                              <strong>Job: ${escapeHtml(j.name)} (${escapeHtml(j.runnerName || "pending")}) — ${j.durationSeconds ?? "—"}s</strong>
+                              <button class="btn btn-fetch-job-logs" data-repo="${escapeHtml(r.nameWithOwner)}" data-job-id="${j.id}" style="padding:2px 8px;font-size:11px;">📄 Charger résumé log</button>
+                            </div>
+                            <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+                              ${(j.steps || []).map((st) => `
+                                <span style="font-size:11px;padding:2px 6px;border-radius:6px;background:${st.conclusion === "failure" ? "rgba(239,68,68,0.22)" : "rgba(148,163,184,0.12)"};">
+                                  ${st.conclusion === "success" ? "✅" : st.conclusion === "failure" ? "❌" : "⏳"} ${escapeHtml(st.name)}${st.durationSeconds != null ? ` (${st.durationSeconds}s)` : ""}
+                                </span>
+                              `).join("")}
+                            </div>
+                            ${cachedLog ? (cachedLog.loading ? `<div style="color:var(--muted);">Chargement des logs GitHub…</div>` : cachedLog.data?.available ? `
+                              <div style="background:#020617;border:1px solid var(--border);border-radius:8px;padding:8px;font-family:monospace;font-size:11px;max-height:200px;overflow:auto;">
+                                ${(cachedLog.data.highlights || []).length ? `<div style="color:#fca5a5;margin-bottom:6px;"><strong>Erreurs détectées :</strong><br/>${cachedLog.data.highlights.map(escapeHtml).join("<br/>")}</div>` : ""}
+                                <div style="color:#cbd5e1;">${(cachedLog.data.tailLines || []).map(escapeHtml).join("<br/>")}</div>
+                              </div>
+                            ` : `<div style="color:#fcd34d;">⚠️ ${escapeHtml(cachedLog.data?.error || "Logs indisponibles")}</div>`) : ""}
+                          </div>
+                        `;
+                      }).join("")}
+                    </div>
+                  ` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `}
+      </div>
+    </div>
+  `;
+
+  document.getElementById("btn-runners-refresh")?.addEventListener("click", () => {
+    fetchRunnersOverview(stage, { force: true });
+  });
+  stage.querySelectorAll("[data-runners-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeRunnersFilter = btn.getAttribute("data-runners-filter") || "ALL";
+      renderOrgRunners(stage, snap, { skipFetch: true });
+    });
+  });
+  stage.querySelectorAll(".btn-toggle-runner-detail").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.getAttribute("data-run-id"));
+      if (expandedRunnerIds.has(id)) expandedRunnerIds.delete(id);
+      else expandedRunnerIds.add(id);
+      renderOrgRunners(stage, snap, { skipFetch: true });
+    });
+  });
+  stage.querySelectorAll(".btn-fetch-job-logs").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const repo = btn.getAttribute("data-repo");
+      const jobId = Number(btn.getAttribute("data-job-id"));
+      if (repo && jobId) fetchRunnerJobLogs(stage, repo, jobId);
+    });
+  });
 }
 
 function renderOrgCockpit(stage, snap, opts = {}) {
@@ -2952,6 +3373,7 @@ function renderOrgOverview(stage, snap) {
             </div>
           </div>
           ${renderRecentAgentReportsCard(snap, "btn-hub-open-agents", true)}
+          ${renderMoshiIssuesCard(snap)}
           ${(kusanagi?.news?.length) ? `
           <div class="card">
             <div class="row" style="justify-content:space-between;align-items:center;">
@@ -3269,6 +3691,7 @@ function renderLifeInfra(stage, snap) {
             </div>
           </div>
           ${renderRecentAgentReportsCard(snap, "btn-infra-open-agents", false)}
+          ${renderMoshiIssuesCard(snap)}
         </div>
       </div>
     </div>
@@ -3678,8 +4101,9 @@ function renderConfigPage(stage, snap) {
                 <option value="ORG_LIFE_INFRA">Vie Quotidienne & Infra</option>
                 <option value="ORG_NEWS">Actualités Kusanagi</option>
                 <option value="ORG_AGENTS">Rapports Agents & Upgrades</option>
-                <option value="ORG_COCKPIT">Cockpit PRs & Agents (Suiveur)</option>
                 <option value="ORG_REPORTS">Rapports & Synthèses</option>
+                <option value="ORG_COCKPIT">Cockpit PRs & Agents (Suiveur)</option>
+                <option value="ORG_RUNNERS">Runners GitHub Actions (jo3)</option>
                 <option value="ORG_3D_PRINT">Impression 3D & Ender</option>
                 <option value="ORG_STREAM_DECK">Stream Deck & PC</option>
                 <option value="ORG_AGENDA">Org — Planning & Mails</option>

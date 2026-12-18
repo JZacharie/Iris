@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use iris_core::{
-    ActiveAlert, AgentUpgradeReport, BarthesState, ClusterStatus, CommsStatus,
+    ActiveAlert, ActivityReport, AgentUpgradeReport, BarthesState, ClusterStatus, CommsStatus,
     DashboardUrlFormatter, DeckActionEvent, DeckActionKind, DeckButton, DisplayScreen, DriveOrder,
     EcoleDirecteStatus, GitHubPrSummary, HitlDecision, HitlDecisionStatus, HomeAssistantData,
     InfraStatus, IrisCommand, IrisError, IrisPersistedState, IrisSettings, IrisSnapshot,
-    KusanagiInfraData, MqttCommandParser, MqttConnectionState, OrgEvent, OrgFeedData, OrgMail,
-    OrgNote, OrgReport, PcTelemetry, Printer3DStatus, Result, ScreenType, ShoppingItem,
+    KusanagiInfraData, MoshiIssue, MqttCommandParser, MqttConnectionState, OrgEvent, OrgFeedData,
+    OrgMail, OrgNote, PcTelemetry, Printer3DStatus, Result, ScreenType, ShoppingItem,
     SlackMessageItem, VoiceIntentResult, WeatherForecast,
 };
 use tokio::sync::{broadcast, RwLock};
@@ -31,8 +31,9 @@ struct InnerState {
     shopping_list: Vec<ShoppingItem>,
     drive_orders: Vec<DriveOrder>,
     agent_reports: Vec<AgentUpgradeReport>,
+    reports: Vec<ActivityReport>,
+    moshi_issues: Vec<MoshiIssue>,
     hitl_decisions: Vec<HitlDecision>,
-    org_reports: Vec<OrgReport>,
     infra: InfraStatus,
     home_assistant: Option<HomeAssistantData>,
     ecoledirecte: Option<EcoleDirecteStatus>,
@@ -76,8 +77,9 @@ impl InnerState {
             shopping_list: persisted.shopping_list,
             drive_orders: persisted.drive_orders,
             agent_reports: persisted.agent_reports,
+            reports: persisted.reports,
+            moshi_issues: persisted.moshi_issues,
             hitl_decisions: persisted.hitl_decisions,
-            org_reports: persisted.org_reports,
             infra: InfraStatus::default(),
             home_assistant: None,
             ecoledirecte: None,
@@ -109,8 +111,9 @@ impl InnerState {
             shopping_list: self.shopping_list.clone(),
             drive_orders: self.drive_orders.clone(),
             agent_reports: self.agent_reports.clone(),
+            reports: self.reports.clone(),
+            moshi_issues: self.moshi_issues.clone(),
             hitl_decisions: self.hitl_decisions.clone(),
-            org_reports: self.org_reports.clone(),
             settings: self.settings.clone(),
             active_screen_id: self.active_screen.as_ref().map(|s| s.id.clone()),
         }
@@ -160,8 +163,9 @@ impl InnerState {
             infra: self.infra.clone(),
             home_assistant: self.home_assistant.clone(),
             agent_reports: self.agent_reports.clone(),
+            reports: self.reports.clone(),
+            moshi_issues: self.moshi_issues.clone(),
             hitl_decisions: self.hitl_decisions.clone(),
-            org_reports: self.org_reports.clone(),
             printer3d: self.printer3d.clone(),
             last_voice_intent: self.last_voice_intent.clone(),
             deck_buttons: self.deck_buttons.clone(),
@@ -217,7 +221,6 @@ fn compute_barthes_state(
                 | ScreenType::OrgNews
                 | ScreenType::OrgAgents
                 | ScreenType::OrgCockpit
-                | ScreenType::OrgReports
                 | ScreenType::Org3DPrint
         )
     }) {
@@ -702,37 +705,6 @@ impl IrisController {
         snapshot
     }
 
-    pub async fn upsert_org_report(&self, mut report: OrgReport) -> IrisSnapshot {
-        let now_ms = Utc::now().timestamp_millis();
-        report.date = report.date.trim().to_string();
-        if report.date.is_empty() {
-            report.date = Utc::now().format("%Y-%m-%d").to_string();
-        }
-        report.period = report.period.trim().to_lowercase();
-        if report.period.is_empty() {
-            report.period = "daily".to_string();
-        }
-        if report.id.trim().is_empty() {
-            report.id = format!("{}-{}", report.date, report.period);
-        } else {
-            report.id = report.id.trim().to_string();
-        }
-        if report.created_at_epoch_ms == 0 {
-            report.created_at_epoch_ms = now_ms;
-        }
-        if report.updated_at_epoch_ms == 0 {
-            report.updated_at_epoch_ms = now_ms;
-        }
-        let (snapshot, persisted) = {
-            let mut state = self.inner.write().await;
-            upsert_org_report_in_list(&mut state.org_reports, report);
-            sort_and_trim_org_reports(&mut state.org_reports);
-            (state.snapshot(), state.to_persisted())
-        };
-        self.persist_and_broadcast(&persisted, &snapshot).await;
-        snapshot
-    }
-
     pub async fn merge_agent_reports(&self, reports: Vec<AgentUpgradeReport>) -> IrisSnapshot {
         let changed = {
             let mut state = self.inner.write().await;
@@ -771,6 +743,90 @@ impl IrisController {
         };
         self.persist_and_broadcast(&persisted, &snapshot).await;
         snapshot
+    }
+
+    pub async fn upsert_report(&self, mut report: ActivityReport) -> IrisSnapshot {
+        let now = Utc::now().to_rfc3339();
+        if report.period.trim().is_empty() {
+            report.period = "daily".to_string();
+        }
+        if report.id.trim().is_empty() {
+            report.id = format!(
+                "{}-{}",
+                report.date.trim(),
+                report.period.trim().to_lowercase()
+            );
+        }
+        if report.created_at.trim().is_empty() {
+            report.created_at = now.clone();
+        }
+        if report.updated_at.trim().is_empty() {
+            report.updated_at = now;
+        }
+        let (snapshot, persisted) = {
+            let mut state = self.inner.write().await;
+            if let Some(pos) = state.reports.iter().position(|r| r.id == report.id) {
+                state.reports[pos] = report;
+            } else {
+                state.reports.insert(0, report);
+            }
+            if state.reports.len() > 100 {
+                state.reports.truncate(100);
+            }
+            state.reports.sort_by(|a, b| b.date.cmp(&a.date));
+            (state.snapshot(), state.to_persisted())
+        };
+        self.persist_and_broadcast(&persisted, &snapshot).await;
+        snapshot
+    }
+
+    pub async fn get_moshi_issues(&self, source_filter: Option<&str>) -> Vec<MoshiIssue> {
+        let state = self.inner.read().await;
+        let filter = source_filter
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+        state
+            .moshi_issues
+            .iter()
+            .filter(|issue| {
+                filter
+                    .as_ref()
+                    .map(|f| issue.source.trim().eq_ignore_ascii_case(f))
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub async fn upsert_moshi_issue(&self, mut issue: MoshiIssue) -> (MoshiIssue, IrisSnapshot) {
+        let now = Utc::now().to_rfc3339();
+        if issue.created_at.trim().is_empty() {
+            issue.created_at = now;
+        }
+        if issue.source.trim().is_empty() {
+            issue.source = "mobile".to_string();
+        }
+        if issue.id.trim().is_empty() {
+            issue.id = match issue.number {
+                Some(num) => format!("{}#{}", issue.repo.trim(), num),
+                None => format!("{}-{}", issue.repo.trim(), issue.created_at),
+            };
+        }
+        let saved = issue.clone();
+        let (snapshot, persisted) = {
+            let mut state = self.inner.write().await;
+            if let Some(pos) = state.moshi_issues.iter().position(|x| x.id == issue.id) {
+                state.moshi_issues[pos] = issue;
+            } else {
+                state.moshi_issues.insert(0, issue);
+            }
+            if state.moshi_issues.len() > 200 {
+                state.moshi_issues.truncate(200);
+            }
+            (state.snapshot(), state.to_persisted())
+        };
+        self.persist_and_broadcast(&persisted, &snapshot).await;
+        (saved, snapshot)
     }
 
     pub async fn merge_hitl_decisions(&self, decisions: Vec<HitlDecision>) -> IrisSnapshot {
@@ -1279,31 +1335,6 @@ fn sort_and_trim_agent_reports(list: &mut Vec<AgentUpgradeReport>) {
     }
 }
 
-fn upsert_org_report_in_list(list: &mut Vec<OrgReport>, mut incoming: OrgReport) {
-    if let Some(slot) = list
-        .iter_mut()
-        .find(|r| r.id == incoming.id || (r.date == incoming.date && r.period == incoming.period))
-    {
-        if slot.created_at_epoch_ms > 0 {
-            incoming.created_at_epoch_ms = slot.created_at_epoch_ms;
-        }
-        *slot = incoming;
-    } else {
-        list.push(incoming);
-    }
-}
-
-fn sort_and_trim_org_reports(list: &mut Vec<OrgReport>) {
-    list.sort_by(|a, b| {
-        b.date
-            .cmp(&a.date)
-            .then_with(|| b.updated_at_epoch_ms.cmp(&a.updated_at_epoch_ms))
-    });
-    if list.len() > 90 {
-        list.truncate(90);
-    }
-}
-
 fn upsert_hitl_decision_in_list(
     decisions: &mut Vec<HitlDecision>,
     incoming: HitlDecision,
@@ -1381,8 +1412,9 @@ mod tests {
             shopping_list: vec![],
             drive_orders: vec![],
             agent_reports: vec![],
+            reports: vec![],
+            moshi_issues: vec![],
             hitl_decisions: vec![],
-            org_reports: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }

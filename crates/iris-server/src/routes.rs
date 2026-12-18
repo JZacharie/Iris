@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -11,13 +11,13 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use iris_application::IrisController;
 use iris_core::{
-    ActiveAlert, AgentUpgradeReport, AlertSeverity, AuditLogEntry, CommsStatus, DeckButton,
-    DisplayScreen, DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings, IrisSnapshot,
-    OrgEvent, OrgMail, OrgReport, PcTelemetry, ScreenType, ShoppingItem,
+    ActiveAlert, ActivityReport, AgentUpgradeReport, AlertSeverity, AuditLogEntry, CommsStatus,
+    DeckButton, DisplayScreen, DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings,
+    IrisSnapshot, MoshiIssue, OrgEvent, OrgMail, PcTelemetry, RunnersOverview, ScreenType, ShoppingItem,
 };
 use iris_infrastructure::{
-    now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient,
-    JiraPrValidatorClient, OtlpExporter, RumqttcAdapter, SlackClient, TraceContext,
+    now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient, GitHubClient,
+    JiraPrValidatorClient, K8sClient, OtlpExporter, RumqttcAdapter, SlackClient, TraceContext,
     VoiceIntentEngine,
 };
 use prometheus::{Encoder, TextEncoder};
@@ -41,6 +41,9 @@ pub struct AppState {
     pub slack: Arc<SlackClient>,
     pub amaraki: Arc<AmarakiClient>,
     pub cockpit: Arc<JiraPrValidatorClient>,
+    pub github: Arc<GitHubClient>,
+    pub k8s: Arc<K8sClient>,
+    pub runners_cache: Arc<tokio::sync::RwLock<Option<(Instant, RunnersOverview)>>>,
     pub otlp: Arc<OtlpExporter>,
     pub audit: Arc<AuditLogger>,
     pub auth: AuthConfig,
@@ -124,7 +127,8 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/renders/{id}", get(get_screen_render))
         .route("/api/renders/{id}/meta", get(get_render_meta))
         .route("/api/state", get(get_state))
-        .route("/api/reports", get(get_org_reports))
+        .route("/api/reports", get(get_reports))
+        .route("/api/issues", get(get_moshi_issues))
         .route("/api/agents/reports", get(get_agent_reports))
         .route("/api/printer3d/status", get(get_printer3d_status))
         .route(
@@ -137,6 +141,8 @@ pub fn api_router(state: AppState) -> Router {
             "/api/cockpit/agents/avatars/{name}",
             get(get_cockpit_agent_avatar),
         )
+        .route("/api/runners", get(get_runners_overview))
+        .route("/api/runners/logs", get(get_runner_job_logs))
         .route("/api/openui/spec", get(get_openui_spec))
         .route("/api/openui/poc", get(get_openui_poc))
         .route("/api/openui/validate", post(validate_openui))
@@ -173,7 +179,8 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/home/cleardrive/{id}", delete(delete_drive_order))
         .route("/api/pc/telemetry", post(update_pc_telemetry))
         .route("/api/infra/proxmox/update", post(update_proxmox_vms))
-        .route("/api/reports", post(post_org_report))
+        .route("/api/reports", post(post_report))
+        .route("/api/issues", post(post_moshi_issue))
         .route("/api/agents/reports", post(post_agent_report))
         .route("/api/agents/trigger", post(trigger_amaraki_agent))
         .route("/api/voice/intent", post(post_voice_intent))
@@ -622,27 +629,96 @@ async fn update_proxmox_vms(State(state): State<AppState>) -> impl IntoResponse 
 }
 
 #[derive(Deserialize)]
-struct OrgReportsQuery {
+struct ReportsQuery {
     #[serde(default)]
     date: Option<String>,
     #[serde(default)]
     period: Option<String>,
     #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
     limit: Option<usize>,
 }
 
-async fn get_org_reports(
+#[derive(Debug, Default, Deserialize)]
+struct IssuesQuery {
+    source: Option<String>,
+}
+
+async fn get_moshi_issues(
     State(state): State<AppState>,
-    Query(query): Query<OrgReportsQuery>,
-) -> Json<Vec<OrgReport>> {
-    let mut reports = state.controller.snapshot().await.org_reports;
+    Query(query): Query<IssuesQuery>,
+) -> Json<Vec<MoshiIssue>> {
+    let issues = state
+        .controller
+        .get_moshi_issues(query.source.as_deref())
+        .await;
+    Json(issues)
+}
+
+async fn post_moshi_issue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(issue): Json<MoshiIssue>,
+) -> impl IntoResponse {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
+
+    if issue.repo.trim().is_empty() || issue.title.trim().is_empty() {
+        record_audit_and_otlp(
+            &state,
+            &trace_ctx,
+            identity.as_ref(),
+            "api",
+            "issues.upsert",
+            None,
+            "missing repo or title",
+            "rejected_invalid_payload",
+            None,
+            start_ns,
+            false,
+        );
+        return with_traceparent(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "repo and title are required" })),
+            )
+                .into_response(),
+            &traceparent,
+        );
+    }
+
+    let (saved, _) = state.controller.upsert_moshi_issue(issue).await;
+    record_audit_and_otlp(
+        &state,
+        &trace_ctx,
+        identity.as_ref(),
+        "api",
+        "issues.upsert",
+        Some(saved.id.as_str()),
+        &format!("{} ({})", saved.title, saved.source),
+        "accepted",
+        None,
+        start_ns,
+        true,
+    );
+    with_traceparent((StatusCode::CREATED, Json(saved)).into_response(), &traceparent)
+}
+
+async fn get_reports(
+    State(state): State<AppState>,
+    Query(query): Query<ReportsQuery>,
+) -> Json<Vec<ActivityReport>> {
+    let mut reports = state.controller.snapshot().await.reports;
     if let Some(date) = query
         .date
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        reports.retain(|r| r.date == date);
+        reports.retain(|r| r.date == date || r.date.starts_with(date));
     }
     if let Some(period) = query
         .period
@@ -652,27 +728,87 @@ async fn get_org_reports(
     {
         reports.retain(|r| r.period.eq_ignore_ascii_case(period));
     }
+    if let Some(repo) = query
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let needle = repo.to_lowercase();
+        reports.retain(|r| {
+            r.entries
+                .iter()
+                .any(|e| e.repo.to_lowercase().contains(&needle))
+        });
+    }
     if let Some(limit) = query.limit {
         reports.truncate(limit);
     }
     Json(reports)
 }
 
-async fn post_org_report(State(state): State<AppState>, Json(report): Json<OrgReport>) -> Response {
-    let has_content = !report.title.trim().is_empty()
-        || !report.executive_summary.trim().is_empty()
-        || !report.entries.is_empty();
-    if !has_content {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": "OrgReport must contain at least a title, executiveSummary, or entries"
-            })),
-        )
-            .into_response();
+async fn post_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(report): Json<ActivityReport>,
+) -> impl IntoResponse {
+    let start_ns = now_unix_nanos();
+    let trace_ctx = extract_trace_context(&headers);
+    let traceparent = trace_ctx.to_traceparent();
+
+    if report.date.trim().is_empty() {
+        record_audit_and_otlp(
+            &state,
+            &trace_ctx,
+            identity.as_ref(),
+            "api",
+            "reports.upsert",
+            None,
+            "missing date",
+            "rejected_invalid_payload",
+            None,
+            start_ns,
+            false,
+        );
+        return with_traceparent(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Le champ 'date' est requis (YYYY-MM-DD)." })),
+            )
+                .into_response(),
+            &traceparent,
+        );
     }
-    let snapshot = state.controller.upsert_org_report(report).await;
-    (StatusCode::OK, Json(snapshot)).into_response()
+
+    let summary_preview = format!(
+        "date={} period={} entries={}",
+        report.date,
+        report.period,
+        report.entries.len()
+    );
+    let snap = state.controller.upsert_report(report).await;
+    let saved = snap.reports.first().cloned();
+    let target_id = saved.as_ref().map(|r| r.id.clone());
+
+    record_audit_and_otlp(
+        &state,
+        &trace_ctx,
+        identity.as_ref(),
+        "api",
+        "reports.upsert",
+        target_id.as_deref(),
+        &summary_preview,
+        "persisted",
+        None,
+        start_ns,
+        true,
+    );
+
+    with_traceparent(
+        (StatusCode::CREATED, Json(saved)).into_response(),
+        &traceparent,
+    )
 }
 
 async fn get_agent_reports(State(state): State<AppState>) -> Json<Vec<AgentUpgradeReport>> {
@@ -1733,6 +1869,69 @@ async fn get_cockpit_overview(State(state): State<AppState>) -> impl IntoRespons
     Json(overview).into_response()
 }
 
+#[derive(Deserialize)]
+struct RunnersQuery {
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+/// GET /api/runners — observabilité des runners GitHub Actions ARC sur jo3 + recommandations DevOps
+async fn get_runners_overview(
+    State(state): State<AppState>,
+    Query(query): Query<RunnersQuery>,
+) -> impl IntoResponse {
+    let force = query.force.unwrap_or(false);
+    if !force {
+        let guard = state.runners_cache.read().await;
+        if let Some((cached_at, ref overview)) = *guard {
+            if cached_at.elapsed() < Duration::from_secs(30) {
+                return Json(overview.clone()).into_response();
+            }
+        }
+    }
+
+    let snap = state.controller.snapshot().await;
+    let arc_pods = state.k8s.fetch_arc_runner_pods().await.unwrap_or_default();
+    let overview = state
+        .github
+        .fetch_runners_overview(
+            &snap.settings.org.github_repos,
+            &snap.agent_reports,
+            arc_pods,
+        )
+        .await;
+
+    {
+        let mut guard = state.runners_cache.write().await;
+        *guard = Some((Instant::now(), overview.clone()));
+    }
+
+    Json(overview).into_response()
+}
+
+#[derive(Deserialize)]
+struct RunnerLogsQuery {
+    repo: String,
+    job_id: u64,
+}
+
+/// GET /api/runners/logs?repo=JZacharie/jo3&job_id=12345 — résumé et fin de log d'un job GitHub Actions
+async fn get_runner_job_logs(
+    State(state): State<AppState>,
+    Query(query): Query<RunnerLogsQuery>,
+) -> impl IntoResponse {
+    let repo = query.repo.trim();
+    if !repo.contains('/') || repo.contains("..") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Paramètre repo invalide" })),
+        )
+            .into_response();
+    }
+    let summary = state.github.fetch_job_log_summary(repo, query.job_id).await;
+    Json(summary).into_response()
+}
+
 /// GET /api/cockpit/agents/avatars/{name} — proxy lecture seule des avatars Amaraki avec fallback SVG
 async fn get_cockpit_agent_avatar(
     State(state): State<AppState>,
@@ -2236,6 +2435,9 @@ mod tests {
         let cockpit = Arc::new(JiraPrValidatorClient::with_base_url(
             DEFAULT_JIRA_PR_VALIDATOR_URL,
         ));
+        let github = Arc::new(GitHubClient::new());
+        let k8s = Arc::new(K8sClient::new());
+        let runners_cache = Arc::new(tokio::sync::RwLock::new(None));
         let otlp = Arc::new(match otlp_url {
             Some(url) => OtlpExporter::with_endpoint(url, None),
             None => OtlpExporter::from_env(),
@@ -2251,6 +2453,9 @@ mod tests {
             slack,
             amaraki,
             cockpit,
+            github,
+            k8s,
+            runners_cache,
             otlp,
             audit,
             auth,
@@ -2845,14 +3050,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn org_reports_api_persists_filters_and_requires_auth() {
-        let state = test_state(
-            AuthConfig::for_tests(Some("report-secret"), None, false),
+    async fn reports_api_requires_auth_persists_atomically_and_filters_by_date() {
+        let dir = std::env::temp_dir().join(format!("iris-reports-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("iris_state.json");
+        let repo = Arc::new(iris_infrastructure::JsonFileRepository::new(&state_path));
+        let initial_state = repo.load().await.unwrap();
+        let controller = IrisController::new(initial_state, repo.clone());
+        let mut state = test_state(
+            AuthConfig::for_tests(Some("test-token-123"), None, false),
             "ws://127.0.0.1:8998/ws".to_string(),
         );
+        state.mqtt = RumqttcAdapter::new(Arc::clone(&controller));
+        state.controller = controller;
         let app = api_router(state);
 
-        // Unauthorized POST must fail with 401
+        // Unauthenticated POST must be rejected
         let unauth_resp = app
             .clone()
             .oneshot(
@@ -2860,130 +3073,202 @@ mod tests {
                     .method("POST")
                     .uri("/api/reports")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"date":"2026-12-15","title":"Daily"}"#))
+                    .body(Body::from(
+                        r#"{"date":"2026-12-15","executiveSummary":"Test"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
 
-        // Empty payload must fail with 400 when authenticated
-        let empty_resp = app
+        // Authenticated POST with missing date must return 400
+        let invalid_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/reports")
-                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::AUTHORIZATION, "Bearer test-token-123")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"date":"2026-12-15"}"#))
+                    .body(Body::from(r#"{"date":"  ","executiveSummary":"Test"}"#))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_resp.status(), StatusCode::BAD_REQUEST);
 
-        // Valid POST with Bearer token succeeds
+        // Valid authenticated POST (supports snake_case & camelCase aliases)
         let payload = serde_json::json!({
             "date": "2026-12-15",
             "period": "daily",
-            "title": "Synthèse Section 9",
-            "executiveSummary": "Livraison continue sur Iris et jo3.",
+            "title": "Synthèse quotidienne",
+            "executive_summary": "Livraison de la page Rapports & Synthèses dans Iris.",
+            "author": "amaraki",
             "metrics": {
-                "activeRepos": 3,
-                "prsMerged": 4,
-                "issuesResolved": 5,
-                "keyGains": ["Observabilité renforcée", "Moins de dette CI"]
+                "active_repos": 3,
+                "prs_merged": 5,
+                "issues_resolved": 4,
+                "key_gains": ["Visibilité quotidienne", "Persistance atomique"]
             },
             "entries": [
                 {
-                    "title": "Page Rapports Iris",
-                    "what": "Ajout de ORG_REPORTS et /api/reports",
-                    "why": "Centraliser les synthèses quotidiennes",
-                    "gain": "Visibilité immédiate sur l'impact",
+                    "title": "Page ORG_REPORTS",
+                    "what": "Ajout de GET/POST /api/reports et écran dédié",
+                    "why": "Centraliser les synthèses Amaraki",
+                    "gain": "Lecture claire Quoi/Pourquoi/Gain",
                     "repo": "JZacharie/Iris",
                     "links": [
-                        { "label": "Issue #15", "url": "https://github.com/JZacharie/Iris/issues/15" },
-                        "https://github.com/JZacharie/Iris"
+                        { "label": "Issue #15", "url": "https://github.com/JZacharie/Iris/issues/15", "kind": "issue" }
                     ]
                 }
-            ],
-            "author": "amaraki-reporter"
+            ]
         });
-        let post_resp = app
+
+        let create_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/reports")
-                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::AUTHORIZATION, "Bearer test-token-123")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(payload.to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(post_resp.status(), StatusCode::OK);
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
 
-        // Second report on another date
-        let older_payload = serde_json::json!({
+        // Second report for another date
+        let payload2 = serde_json::json!({
             "date": "2026-12-14",
             "period": "daily",
-            "title": "Synthèse veille",
-            "executiveSummary": "Maintenance cluster."
+            "executiveSummary": "Maintenance cluster jo3.",
+            "entries": [
+                { "title": "Upgrade ArgoCD", "what": "Bump v2.13", "why": "Sécurité", "gain": "Stabilité", "repo": "JZacharie/jo3" }
+            ]
         });
-        let older_resp = app
+        let create_resp2 = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/api/reports")
-                    .header(header::AUTHORIZATION, "Bearer report-secret")
+                    .header(header::AUTHORIZATION, "Bearer test-token-123")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(older_payload.to_string()))
+                    .body(Body::from(payload2.to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(older_resp.status(), StatusCode::OK);
+        assert_eq!(create_resp2.status(), StatusCode::CREATED);
 
-        // GET /api/reports returns sorted reports (newest date first)
-        let list_resp = app
+        // GET /api/reports?date=2026-12-15 returns only matching date
+        let get_filtered = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/reports")
+                    .uri("/api/reports?date=2026-12-15")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        let list_body = axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+        assert_eq!(get_filtered.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(get_filtered.into_body(), usize::MAX)
             .await
             .unwrap();
-        let reports: Vec<OrgReport> = serde_json::from_slice(&list_body).unwrap();
-        assert_eq!(reports.len(), 2);
-        assert_eq!(reports[0].date, "2026-12-15");
-        assert_eq!(reports[0].entries[0].links.len(), 2);
-        assert_eq!(reports[1].date, "2026-12-14");
+        let list: Vec<ActivityReport> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].date, "2026-12-15");
+        assert_eq!(list[0].metrics.prs_merged, 5);
+        assert_eq!(list[0].entries[0].repo, "JZacharie/Iris");
 
-        // GET /api/reports?date=2026-12-14 filters accurately
-        let filtered_resp = app
+        // Verify atomic persistence on disk by reloading a fresh repository
+        let reloaded = iris_infrastructure::JsonFileRepository::new(&state_path)
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(reloaded.reports.len(), 2);
+        assert_eq!(reloaded.reports[0].date, "2026-12-15");
+        assert_eq!(reloaded.reports[1].date, "2026-12-14");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn moshi_issues_post_and_source_filter_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("iris-issues-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("iris_state.json");
+        let repo = Arc::new(iris_infrastructure::JsonFileRepository::new(&state_path));
+        let initial_state = repo.load().await.unwrap();
+        let controller = IrisController::new(initial_state, repo);
+        let mut state = test_state(
+            AuthConfig::for_tests(Some("test-token-123"), None, false),
+            "ws://127.0.0.1:8998/ws".to_string(),
+        );
+        state.mqtt = RumqttcAdapter::new(Arc::clone(&controller));
+        state.controller = controller;
+        let app = api_router(state);
+
+        let unauth_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/reports?date=2026-12-14")
+                    .method("POST")
+                    .uri("/api/issues")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"repo":"JZacharie/Moshi","title":"Test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        for (num, source) in [(11, "mobile"), (12, "desktop")] {
+            let payload = serde_json::json!({
+                "repo": "JZacharie/Moshi",
+                "number": num,
+                "title": format!("Issue #{num}"),
+                "body": "Body",
+                "html_url": format!("https://github.com/JZacharie/Moshi/issues/{num}"),
+                "labels": ["bmad-ready"],
+                "source": source
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/issues")
+                        .header(header::AUTHORIZATION, "Bearer test-token-123")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+
+        let filtered = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/issues?source=mobile")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(filtered_resp.status(), StatusCode::OK);
-        let filtered_body = axum::body::to_bytes(filtered_resp.into_body(), usize::MAX)
+        assert_eq!(filtered.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(filtered.into_body(), usize::MAX)
             .await
             .unwrap();
-        let filtered: Vec<OrgReport> = serde_json::from_slice(&filtered_body).unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].title, "Synthèse veille");
+        let list: Vec<MoshiIssue> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, "mobile");
+        assert_eq!(list[0].number, Some(11));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

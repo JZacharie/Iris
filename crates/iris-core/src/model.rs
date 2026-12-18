@@ -16,8 +16,9 @@ pub enum ScreenType {
     OrgHome,
     OrgNews,
     OrgAgents,
-    OrgCockpit,
     OrgReports,
+    OrgCockpit,
+    OrgRunners,
     #[serde(rename = "ORG_3D_PRINT", alias = "ORG3_D_PRINT")]
     Org3DPrint,
 }
@@ -41,8 +42,9 @@ impl ScreenType {
             Self::OrgHome => "Maison & Énergie",
             Self::OrgNews => "Actualités Kusanagi",
             Self::OrgAgents => "Rapports Agents & Upgrades",
-            Self::OrgCockpit => "Cockpit PRs & Agents (Suiveur)",
             Self::OrgReports => "Rapports & Synthèses",
+            Self::OrgCockpit => "Cockpit PRs & Agents (Suiveur)",
+            Self::OrgRunners => "Runners GitHub Actions (jo3)",
             Self::Org3DPrint => "Impression 3D & Ender",
         }
     }
@@ -759,6 +761,97 @@ pub struct AgentUpgradeReport {
     pub updated_at_epoch_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportLink {
+    pub label: String,
+    pub url: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportEntry {
+    pub title: String,
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub gain: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub links: Vec<ReportLink>,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportMetrics {
+    #[serde(default, alias = "active_repos")]
+    pub active_repos: u32,
+    #[serde(default, alias = "prs_merged")]
+    pub prs_merged: u32,
+    #[serde(default, alias = "issues_resolved")]
+    pub issues_resolved: u32,
+    #[serde(default, alias = "commits_count")]
+    pub commits_count: Option<u32>,
+    #[serde(default, alias = "key_gains")]
+    pub key_gains: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoshiIssue {
+    #[serde(default)]
+    pub id: String,
+    pub repo: String,
+    #[serde(default)]
+    pub number: Option<u64>,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default, alias = "html_url")]
+    pub html_url: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default = "default_issue_source")]
+    pub source: String,
+    #[serde(default, alias = "created_at")]
+    pub created_at: String,
+}
+
+fn default_issue_source() -> String {
+    "mobile".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityReport {
+    #[serde(default)]
+    pub id: String,
+    pub date: String,
+    #[serde(default = "default_report_period")]
+    pub period: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "executive_summary")]
+    pub executive_summary: String,
+    #[serde(default)]
+    pub metrics: ReportMetrics,
+    #[serde(default)]
+    pub entries: Vec<ReportEntry>,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default, alias = "created_at")]
+    pub created_at: String,
+    #[serde(default, alias = "updated_at")]
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HitlDecisionStatus {
@@ -801,112 +894,6 @@ pub struct HitlDecision {
     pub callback_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgReportLink {
-    #[serde(default)]
-    pub label: String,
-    pub url: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OrgReportLinkInput {
-    Text(String),
-    Object(OrgReportLink),
-}
-
-fn deserialize_report_links<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<OrgReportLink>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let items: Vec<OrgReportLinkInput> = Vec::deserialize(deserializer)?;
-    Ok(items
-        .into_iter()
-        .filter_map(|item| match item {
-            OrgReportLinkInput::Text(url) => {
-                let trimmed = url.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(OrgReportLink {
-                        label: "Lien".to_string(),
-                        url: trimmed,
-                    })
-                }
-            }
-            OrgReportLinkInput::Object(mut link) => {
-                link.url = link.url.trim().to_string();
-                link.label = link.label.trim().to_string();
-                if link.url.is_empty() {
-                    None
-                } else {
-                    if link.label.is_empty() {
-                        link.label = "Lien".to_string();
-                    }
-                    Some(link)
-                }
-            }
-        })
-        .collect())
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgReportMetrics {
-    #[serde(default, alias = "active_repos")]
-    pub active_repos: u32,
-    #[serde(default, alias = "prs_merged")]
-    pub prs_merged: u32,
-    #[serde(default, alias = "issues_resolved")]
-    pub issues_resolved: u32,
-    #[serde(default, alias = "key_gains")]
-    pub key_gains: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgReportEntry {
-    pub title: String,
-    #[serde(default)]
-    pub what: String,
-    #[serde(default)]
-    pub why: String,
-    #[serde(default)]
-    pub gain: String,
-    #[serde(default)]
-    pub repo: String,
-    #[serde(default, deserialize_with = "deserialize_report_links")]
-    pub links: Vec<OrgReportLink>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrgReport {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub date: String,
-    #[serde(default = "default_report_period")]
-    pub period: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default, alias = "executive_summary")]
-    pub executive_summary: String,
-    #[serde(default)]
-    pub metrics: OrgReportMetrics,
-    #[serde(default)]
-    pub entries: Vec<OrgReportEntry>,
-    #[serde(default)]
-    pub author: String,
-    #[serde(default, alias = "created_at_epoch_ms")]
-    pub created_at_epoch_ms: i64,
-    #[serde(default, alias = "updated_at_epoch_ms")]
-    pub updated_at_epoch_ms: i64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IrisPersistedState {
@@ -927,9 +914,11 @@ pub struct IrisPersistedState {
     #[serde(default)]
     pub agent_reports: Vec<AgentUpgradeReport>,
     #[serde(default)]
-    pub hitl_decisions: Vec<HitlDecision>,
+    pub reports: Vec<ActivityReport>,
     #[serde(default)]
-    pub org_reports: Vec<OrgReport>,
+    pub moshi_issues: Vec<MoshiIssue>,
+    #[serde(default)]
+    pub hitl_decisions: Vec<HitlDecision>,
     pub settings: IrisSettings,
     pub active_screen_id: Option<String>,
 }
@@ -1084,6 +1073,178 @@ pub struct AuditLogEntry {
     pub job_id: Option<String>,
 }
 
+/// Summary of a single step inside a GitHub Actions runner job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerStepSummary {
+    pub number: u32,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+}
+
+/// Summary of a GitHub Actions job executed on a runner (e.g. jo3 ARC runner).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerJobSummary {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    #[serde(default)]
+    pub runner_name: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub is_self_hosted_jo3: bool,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub queue_seconds: Option<u64>,
+    #[serde(default)]
+    pub duration_seconds: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<RunnerStepSummary>,
+    #[serde(default)]
+    pub failed_step: Option<String>,
+}
+
+/// Enriched GitHub Actions workflow run with runner timings, triggering agent & log summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerRunItem {
+    pub id: u64,
+    pub repo: String,
+    pub name_with_owner: String,
+    pub workflow_name: String,
+    pub display_title: String,
+    pub event: String,
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: Option<String>,
+    pub head_branch: String,
+    pub actor: String,
+    #[serde(default)]
+    pub triggering_actor: Option<String>,
+    /// Resolved agent/automation identity (e.g. "renovate[bot]", "antigravity-pr-updater", "Humain").
+    pub resolved_agent: String,
+    pub is_upgrade_or_bot: bool,
+    pub is_self_hosted_jo3: bool,
+    #[serde(default)]
+    pub runner_names: Vec<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub run_started_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub queue_seconds: Option<u64>,
+    #[serde(default)]
+    pub exec_seconds: Option<u64>,
+    #[serde(default)]
+    pub total_seconds: Option<u64>,
+    pub html_url: String,
+    /// Concise human-readable status/log summary (e.g. failed step or all steps ok).
+    pub log_summary: String,
+    #[serde(default)]
+    pub jobs: Vec<RunnerJobSummary>,
+}
+
+/// Aggregated performance and batching metrics per workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerWorkflowMetric {
+    pub repo: String,
+    pub workflow_name: String,
+    pub total_runs: usize,
+    pub success_count: usize,
+    pub failure_count: usize,
+    pub upgrade_bot_runs: usize,
+    pub avg_queue_seconds: u64,
+    pub avg_exec_seconds: u64,
+    pub total_exec_seconds: u64,
+    pub self_hosted_runs: usize,
+    pub batch_candidate: bool,
+    pub recommendation: String,
+}
+
+/// Actionable DevOps optimization or batch/bypass recommendation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerOptimizationHint {
+    pub id: String,
+    pub severity: String,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub estimated_savings: String,
+}
+
+/// Live Kubernetes pod status in namespace `arc-runners`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArcRunnerPodSummary {
+    pub name: String,
+    pub scale_set: String,
+    pub phase: String,
+    pub ready: bool,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+}
+
+/// Full payload for `GET /api/runners` and the Iris Runners dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnersOverview {
+    pub available: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub token_configured: bool,
+    pub repos_checked: Vec<String>,
+    pub total_runs: usize,
+    pub running_count: usize,
+    pub queued_count: usize,
+    pub success_count: usize,
+    pub failure_count: usize,
+    pub self_hosted_count: usize,
+    pub upgrade_bot_count: usize,
+    pub avg_queue_seconds: u64,
+    pub avg_exec_seconds: u64,
+    pub total_exec_minutes: u64,
+    pub fetched_at: String,
+    #[serde(default)]
+    pub runs: Vec<RunnerRunItem>,
+    #[serde(default)]
+    pub workflow_metrics: Vec<RunnerWorkflowMetric>,
+    #[serde(default)]
+    pub optimizations: Vec<RunnerOptimizationHint>,
+    #[serde(default)]
+    pub arc_pods: Vec<ArcRunnerPodSummary>,
+}
+
+/// Detailed log tail summary for a specific GitHub Actions job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerLogSummary {
+    pub repo: String,
+    pub job_id: u64,
+    pub available: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub highlights: Vec<String>,
+    #[serde(default)]
+    pub tail_lines: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IrisSnapshot {
@@ -1104,9 +1265,11 @@ pub struct IrisSnapshot {
     #[serde(default)]
     pub agent_reports: Vec<AgentUpgradeReport>,
     #[serde(default)]
-    pub hitl_decisions: Vec<HitlDecision>,
+    pub reports: Vec<ActivityReport>,
     #[serde(default)]
-    pub org_reports: Vec<OrgReport>,
+    pub moshi_issues: Vec<MoshiIssue>,
+    #[serde(default)]
+    pub hitl_decisions: Vec<HitlDecision>,
     #[serde(default)]
     pub printer3d: Option<Printer3DStatus>,
     #[serde(default)]
@@ -1119,10 +1282,6 @@ pub struct IrisSnapshot {
     pub mqtt_state: MqttConnectionState,
     pub mqtt_status_detail: String,
     pub reload_counter: u64,
-}
-
-fn default_report_period() -> String {
-    "daily".to_string()
 }
 
 fn default_deck_color() -> String {
@@ -1144,6 +1303,9 @@ fn default_weather_lon() -> String {
 
 fn default_true() -> bool {
     true
+}
+fn default_report_period() -> String {
+    "daily".to_string()
 }
 fn default_mqtt_source() -> String {
     "mqtt".to_string()

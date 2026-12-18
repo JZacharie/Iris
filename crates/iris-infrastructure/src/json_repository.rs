@@ -29,8 +29,9 @@ impl JsonFileRepository {
             shopping_list: vec![],
             drive_orders: vec![],
             agent_reports: vec![],
+            reports: vec![],
+            moshi_issues: vec![],
             hitl_decisions: vec![],
-            org_reports: vec![],
             settings: IrisSettings::default(),
             active_screen_id: Some("org-overview".to_string()),
         }
@@ -194,6 +195,16 @@ impl JsonFileRepository {
                 is_alert_target: false,
             },
             DisplayScreen {
+                id: "org-reports".to_string(),
+                name: "Rapports & Synthèses".to_string(),
+                screen_type: ScreenType::OrgReports,
+                url: String::new(),
+                kiosk_mode: true,
+                auto_refresh_seconds: 0,
+                enabled: true,
+                is_alert_target: false,
+            },
+            DisplayScreen {
                 id: "org-cockpit".to_string(),
                 name: "Cockpit (Suiveur)".to_string(),
                 screen_type: ScreenType::OrgCockpit,
@@ -204,9 +215,9 @@ impl JsonFileRepository {
                 is_alert_target: false,
             },
             DisplayScreen {
-                id: "org-reports".to_string(),
-                name: "Rapports & Synthèses".to_string(),
-                screen_type: ScreenType::OrgReports,
+                id: "org-runners".to_string(),
+                name: "Runners CI (jo3)".to_string(),
+                screen_type: ScreenType::OrgRunners,
                 url: String::new(),
                 kiosk_mode: true,
                 auto_refresh_seconds: 0,
@@ -385,6 +396,25 @@ impl StateRepository for JsonFileRepository {
                 if !state
                     .screens
                     .iter()
+                    .any(|s| s.screen_type == ScreenType::OrgReports)
+                {
+                    state.screens.insert(
+                        4.min(state.screens.len()),
+                        DisplayScreen {
+                            id: "org-reports".to_string(),
+                            name: "Rapports & Synthèses".to_string(),
+                            screen_type: ScreenType::OrgReports,
+                            url: String::new(),
+                            kiosk_mode: true,
+                            auto_refresh_seconds: 0,
+                            enabled: true,
+                            is_alert_target: false,
+                        },
+                    );
+                }
+                if !state
+                    .screens
+                    .iter()
                     .any(|s| s.screen_type == ScreenType::OrgCockpit)
                 {
                     state.screens.insert(
@@ -404,14 +434,14 @@ impl StateRepository for JsonFileRepository {
                 if !state
                     .screens
                     .iter()
-                    .any(|s| s.screen_type == ScreenType::OrgReports)
+                    .any(|s| s.screen_type == ScreenType::OrgRunners)
                 {
                     state.screens.insert(
                         5.min(state.screens.len()),
                         DisplayScreen {
-                            id: "org-reports".to_string(),
-                            name: "Rapports & Synthèses".to_string(),
-                            screen_type: ScreenType::OrgReports,
+                            id: "org-runners".to_string(),
+                            name: "Runners CI (jo3)".to_string(),
+                            screen_type: ScreenType::OrgRunners,
                             url: String::new(),
                             kiosk_mode: true,
                             auto_refresh_seconds: 0,
