@@ -13,7 +13,8 @@ use iris_application::IrisController;
 use iris_core::{
     ActiveAlert, ActivityReport, AgentUpgradeReport, AlertSeverity, AuditLogEntry, CommsStatus,
     DeckButton, DisplayScreen, DriveOrder, HitlDecision, HitlDecisionStatus, IrisSettings,
-    IrisSnapshot, MoshiIssue, OrgEvent, OrgMail, PcTelemetry, RunnersOverview, ScreenType, ShoppingItem,
+    IrisSnapshot, MoshiIssue, OrgEvent, OrgMail, PcTelemetry, RunnersOverview, ScreenType,
+    ShoppingItem,
 };
 use iris_infrastructure::{
     now_unix_nanos, AmarakiClient, AuditLogger, DashboardRenderer, EnderClient, GitHubClient,
@@ -704,7 +705,10 @@ async fn post_moshi_issue(
         start_ns,
         true,
     );
-    with_traceparent((StatusCode::CREATED, Json(saved)).into_response(), &traceparent)
+    with_traceparent(
+        (StatusCode::CREATED, Json(saved)).into_response(),
+        &traceparent,
+    )
 }
 
 async fn get_reports(
